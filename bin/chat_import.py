@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""
+Загрузка истории чата из Telegram напрямую в PostgreSQL через Telethon.
+
+Чат должен быть предварительно зарегистрирован через add_chat.py.
+Mediagroup (альбомы) схлопываются в одну запись.
+
+Использование:
+  PYTHONPATH=src python bin/import_history.py --username myfamily
+  PYTHONPATH=src python bin/import_history.py --username myfamily --limit 5000
+"""
+
+import argparse
+import asyncio
+import sys
+from datetime import datetime, timezone
+
+sys.path.insert(0, "src")
+
+from loguru import logger
+from telethon import TelegramClient
+from telethon.sessions import StringSession
+from telethon.tl.types import (
+    MessageMediaDocument,
+    MessageMediaGiveaway,
+    MessageMediaGiveawayResults,
+    MessageMediaPhoto,
+    MessageMediaPoll,
+    MessageMediaStory,
+    PeerUser,
+)
+from telethon.extensions import markdown as tl_markdown
+
+import db_chats
+import db_members
+import db_messages
+import logsetup
+from config import cfg
+
+parser = argparse.ArgumentParser(description="Import Telegram chat history into PostgreSQL")
+parser.add_argument("--username", required=True, help="Chat username/alias as registered in DB (e.g. myfamily)")
+parser.add_argument("--limit",    default=0, type=int, help="Max messages to fetch (0 = all)")
+parser.add_argument("--debug",    action="store_true", help="Enable debug logs")
+args = parser.parse_args()
+
+if args.debug:
+    cfg.logging.loglevel = "debug"
+
+logsetup.setup_logger("import_history")
+
+limit = args.limit or None
+LOCAL_TZ = datetime.now().astimezone().tzinfo or timezone.utc
+
+chat = db_chats.chat_get_by_username(args.username)
+if not chat:
+    logger.error(f"Chat with username '{args.username}' not found. Register it first with add_chat.py")
+    sys.exit(1)
+
+chat_id = chat["chat_id"]
+logger.info(f"Found chat: {chat['title']!r} ({chat_id}) for username '{args.username}'")
+
+
+# ---------------------------------------------------------------------------
+# Telethon helpers (AS IS из PRM2/bin/fetch_channel_posts.py)
+# ---------------------------------------------------------------------------
+
+def _tl_text(obj) -> str:
+    return obj.text if hasattr(obj, 'text') else str(obj)
+
+
+def _tl_extract_media_type(msg) -> str | None:
+    if msg.photo or isinstance(msg.media, MessageMediaPhoto):
+        return "photo"
+    if isinstance(msg.media, MessageMediaDocument) and msg.file:
+        mime = msg.file.mime_type or ""
+        part = mime.split("/")[0]
+        return part if part in ("video", "audio", "image") else "document"
+    if isinstance(msg.media, MessageMediaPoll):
+        return "poll"
+    if isinstance(msg.media, MessageMediaGiveaway):
+        return "giveaway"
+    if isinstance(msg.media, MessageMediaGiveawayResults):
+        return "giveaway_winners"
+    if isinstance(msg.media, MessageMediaStory):
+        return "story"
+    return None
+
+
+def _tl_extract_text(msg) -> str | None:
+    raw_text = tl_markdown.unparse(msg.message or "", msg.entities or [])
+    if raw_text:
+        return raw_text
+
+    media_type = _tl_extract_media_type(msg)
+
+    if msg.photo or isinstance(msg.media, MessageMediaPhoto):
+        return "MEDIA: photo"
+    if isinstance(msg.media, MessageMediaDocument) and msg.file:
+        return msg.file.name or f"MEDIA: {media_type or 'document'}"
+    if isinstance(msg.media, MessageMediaPoll):
+        poll     = msg.media.poll
+        question = _tl_text(poll.question)
+        options  = ', '.join(_tl_text(a.text) for a in poll.answers)
+        return f"POLL: {question}\nOptions: {options}"
+    if isinstance(msg.media, MessageMediaGiveaway):
+        g        = msg.media
+        qty      = getattr(g, 'quantity', '?')
+        months   = getattr(g, 'months', '?')
+        until    = getattr(g, 'until_date', None)
+        date_str = until.strftime('%Y-%m-%d') if until else "unknown"
+        prize    = getattr(g, 'prize_description', None) or f"{months} months Telegram Premium"
+        return f"GIVEAWAY: {qty} winners, prize: {prize}, date: {date_str}"
+    if isinstance(msg.media, MessageMediaGiveawayResults):
+        count = getattr(msg.media, 'winners_count', '?')
+        return f"GIVEAWAY WINNERS: {count} winners"
+    if isinstance(msg.media, MessageMediaStory):
+        return "STORY: forwarded story"
+    if msg.media:
+        return f"MEDIA: {type(msg.media).__name__}"
+    return None
+
+
+def _sender_info(msg) -> tuple[int | None, str | None, str | None]:
+    user_id    = None
+    username   = None
+    first_name = None
+    if isinstance(msg.from_id, PeerUser):
+        user_id = msg.from_id.user_id
+    if msg.sender:
+        username   = getattr(msg.sender, "username", None)
+        first_name = getattr(msg.sender, "first_name", None)
+    return user_id, username, first_name
+
+
+def _reply_to_id(msg) -> int | None:
+    if msg.reply_to and hasattr(msg.reply_to, "reply_to_msg_id"):
+        return msg.reply_to.reply_to_msg_id
+    return None
+
+
+def _to_local_datetime(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(LOCAL_TZ)
+
+
+def _save_single(msg) -> None:
+    local_date = _to_local_datetime(msg.date)
+    user_id, username, first_name = _sender_info(msg)
+    logger.debug(
+        "Import message: message_id={}, media_type={}, date={}, username={}",
+        msg.id,
+        _tl_extract_media_type(msg),
+        local_date.isoformat(),
+        username,
+    )
+    if user_id:
+        last_name = getattr(msg.sender, "last_name", None) if msg.sender else None
+        db_members.member_upsert(chat_id, user_id, username, first_name, last_name)
+    db_messages.message_upsert(
+        chat_id             = chat_id,
+        message_id          = msg.id,
+        user_id             = user_id,
+        username            = username,
+        first_name          = first_name,
+        text                = _tl_extract_text(msg),
+        date                = local_date,
+        reply_to_message_id = _reply_to_id(msg),
+        has_media_group     = False,
+        media_group_id      = None,
+        media_type          = _tl_extract_media_type(msg),
+        extra_data          = None,
+    )
+
+
+def _save_group(msgs: list) -> None:
+    """Схлопывает media group в одну запись и сохраняет в БД (AS IS из PRM2)."""
+    msgs_sorted  = sorted(msgs, key=lambda m: m.id)
+    first        = msgs_sorted[0]
+    first_local_date = _to_local_datetime(first.date)
+    user_id, username, first_name = _sender_info(first)
+
+    if user_id:
+        last_name = getattr(first.sender, "last_name", None) if first.sender else None
+        db_members.member_upsert(chat_id, user_id, username, first_name, last_name)
+
+    for m in msgs_sorted:
+        _, item_username, _ = _sender_info(m)
+        item_local_date = _to_local_datetime(m.date)
+        logger.debug(
+            "Import message: message_id={}, media_type={}, date={}, username={}",
+            m.id,
+            _tl_extract_media_type(m),
+            item_local_date.isoformat(),
+            item_username,
+        )
+
+    media_items = [
+        {'message_id': m.id, 'media_type': _tl_extract_media_type(m)}
+        for m in msgs_sorted
+    ]
+    extra_data = {'media_group': media_items}
+
+    text = next(
+        (tl_markdown.unparse(m.message or "", m.entities or []) for m in msgs_sorted if m.message),
+        None,
+    )
+    if not text:
+        text = _tl_extract_text(first)
+
+    db_messages.message_upsert(
+        chat_id             = chat_id,
+        message_id          = first.id,
+        user_id             = user_id,
+        username            = username,
+        first_name          = first_name,
+        text                = text,
+        date                = first_local_date,
+        reply_to_message_id = _reply_to_id(first),
+        has_media_group     = True,
+        media_group_id      = str(first.grouped_id),
+        media_type          = _tl_extract_media_type(first),
+        extra_data          = extra_data,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Основной цикл
+# ---------------------------------------------------------------------------
+
+telethon_cfg = cfg.telegram.telethon
+client = TelegramClient(
+    StringSession(telethon_cfg.session_string),
+    int(telethon_cfg.api_id),
+    telethon_cfg.api_hash,
+)
+
+
+async def _run_import() -> None:
+    await client.start()
+
+    logger.info(f"Fetching entity for chat_id={chat_id}")
+    entity = await client.get_entity(chat_id)
+
+    min_id = db_messages.messages_max_id(chat_id) or 0
+    if min_id:
+        logger.info(f"Incremental mode: fetching messages with id > {min_id}")
+    else:
+        logger.info("Full import: no messages in DB yet")
+    logger.info(f"Fetching messages, limit={limit or 'all'}")
+
+    raw_count = 0
+    saved_singles = 0
+    saved_groups = 0
+
+    pending_group: list = []
+    pending_group_id: int | None = None
+
+    def _flush_group() -> int:
+        if not pending_group:
+            return 0
+        _save_group(pending_group)
+        return 1
+
+    try:
+        async for msg in client.iter_messages(entity, limit=limit, reverse=True, min_id=min_id):
+            if msg.action or not msg.id:
+                continue
+
+            if msg.grouped_id:
+                if msg.grouped_id == pending_group_id:
+                    pending_group.append(msg)
+                else:
+                    saved_groups += _flush_group()
+                    pending_group.clear()
+                    pending_group.append(msg)
+                    pending_group_id = msg.grouped_id
+            else:
+                saved_groups += _flush_group()
+                pending_group.clear()
+                pending_group_id = None
+                _save_single(msg)
+                saved_singles += 1
+
+            raw_count += 1
+            if raw_count % 1000 == 0:
+                logger.info(
+                    f"  processed {raw_count} messages "
+                    f"(singles={saved_singles}, groups={saved_groups})..."
+                )
+
+        saved_groups += _flush_group()
+    finally:
+        await client.disconnect()
+
+    total = db_messages.messages_count(chat_id)
+    logger.info(
+        f"Done. raw={raw_count}, singles={saved_singles}, groups={saved_groups}. "
+        f"Total in DB for this chat: {total}"
+    )
+
+
+if __name__ == "__main__":
+    asyncio.run(_run_import())

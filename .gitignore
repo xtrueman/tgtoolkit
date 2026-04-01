@@ -1,0 +1,21 @@
+.DS_Store
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+env/
+*.egg-info/
+
+# Секреты
+config/local.yaml
+
+# Логи
+logs/
+
+# Данные
+data/
+
+# Временные файлы
+tmp/
+*.tmp

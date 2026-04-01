@@ -1,0 +1,8 @@
+python-telegram-bot
+telethon
+psycopg2-binary
+httpx
+loguru
+omegaconf
+sentence-transformers
+pgvector
