@@ -23,8 +23,10 @@ from telegram.ext import ContextTypes
 import db_chats
 import db_members
 import db_messages
+import db_user_dialogs
 import query_engine
 import tg_utils
+from config import cfg
 
 # Таймаут ожидания всех элементов media group (секунды)
 MEDIA_GROUP_WAIT = 0.5
@@ -32,8 +34,6 @@ MEDIA_GROUP_WAIT = 0.5
 # Буфер для группировки media group сообщений
 _pending_groups: dict[str, list] = {}
 _pending_tasks: dict[str, asyncio.Task] = {}
-
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -179,9 +179,11 @@ async def _do_period(update: Update, chat_id: int, user_id: int, args_text: str)
         await _reply(update, f"Текущий период: {current}")
         return
 
-    normalized = query_engine.normalize_period_text(args_text)
+    normalized, date_from, date_to = await query_engine.resolve_period_text(
+        args_text,
+        _get_user_period(chat_id, user_id),
+    )
     db_members.member_set_period(chat_id, user_id, normalized)
-    date_from, date_to = query_engine.parse_period(normalized)
     await _reply(
         update,
         (
@@ -202,7 +204,32 @@ async def _do_query(
     query_text: str,
 ) -> None:
     current_period = _get_user_period(chat_id, user_id)
-    answer = await query_engine.run_query(chat_id, query_text, default_period=current_period)
+    dialog_rows = db_user_dialogs.dialogs_get_recent(chat_id, user_id, limit=24)
+    prev_dialog_id = db_user_dialogs.dialog_get_last_entry_id(chat_id, user_id)
+    user_dialog_id = db_user_dialogs.dialog_add(
+        user_id=user_id,
+        chat_id=chat_id,
+        role="user",
+        message_text=query_text,
+        reply_to_id=prev_dialog_id,
+        period_text=current_period,
+    )
+    answer = await query_engine.run_query(
+        chat_id,
+        query_text,
+        default_period=current_period,
+        dialog_rows=dialog_rows,
+    )
+    db_user_dialogs.dialog_add(
+        user_id=user_id,
+        chat_id=chat_id,
+        role="bot",
+        message_text=answer,
+        reply_to_id=user_dialog_id,
+        period_text=current_period,
+        llm_model=cfg.ai.openrouter.model,
+        response_bytes=len(answer.encode("utf-8")),
+    )
     await _reply_html(update, answer)
 
 

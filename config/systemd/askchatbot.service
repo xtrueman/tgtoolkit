@@ -5,11 +5,12 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=askchatbot
-Group=askchatbot
+User=trueman
+Group=trueman
 WorkingDirectory=/srv/askchatbot
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/srv/askchatbot/.venv/bin/python /srv/askchatbot/bin/bot_run.py
+Environment=PYTHONPATH=/srv/askchatbot/src
+ExecStart=/usr/bin/python3 /srv/askchatbot/bin/bot_run.py
 Restart=always
 RestartSec=5
 TimeoutStartSec=60

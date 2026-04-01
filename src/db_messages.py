@@ -169,3 +169,10 @@ def messages_max_id(chat_id: int) -> int | None:
         (chat_id,),
     )
     return row["max_id"] if row else None
+
+
+def messages_delete_by_chat(chat_id: int) -> int:
+    return pgconn.delete(
+        "DELETE FROM messages WHERE chat_id = %s",
+        (chat_id,),
+    )

@@ -62,6 +62,7 @@ docs/       — документация (changelog, заметки)
 
 - Обёртка — `src/pgconn.py` (`pgconn.select_all`, `pgconn.select_one`, `pgconn.update`, `pgconn.select_count`).
 - DDL — только в `sql/schema.sql`.
+- `sql/schema.sql` — справочный (reference) файл для AI-агентов и разработчиков; использовать для понимания целевой структуры БД. Идемпотентность и runtime-защиты (например, `DO $$ ...`) держать в миграциях, а не в справочном файле.
 - Функции БД — в `src/db_*.py`.
 - Используется `ON CONFLICT ... DO UPDATE` (upsert) для идемпотентности.
 - `extra_data JSONB` — сериализация через `json.dumps(..., ensure_ascii=False)`, передаётся как `%s::jsonb`.

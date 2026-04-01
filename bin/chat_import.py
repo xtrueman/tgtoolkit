@@ -7,6 +7,7 @@ Mediagroup (альбомы) схлопываются в одну запись.
 
 Использование:
   PYTHONPATH=src python bin/import_history.py --username myfamily
+  PYTHONPATH=src python bin/import_history.py
   PYTHONPATH=src python bin/import_history.py --username myfamily --limit 5000
 """
 
@@ -21,6 +22,12 @@ from loguru import logger
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 from telethon.tl.types import (
+    MessageActionChatAddUser,
+    MessageActionChatCreate,
+    MessageActionChatDeleteUser,
+    MessageActionChatEditTitle,
+    MessageActionChatJoinedByLink,
+    MessageActionChatJoinedByRequest,
     MessageMediaDocument,
     MessageMediaGiveaway,
     MessageMediaGiveawayResults,
@@ -38,8 +45,9 @@ import logsetup
 from config import cfg
 
 parser = argparse.ArgumentParser(description="Import Telegram chat history into PostgreSQL")
-parser.add_argument("--username", required=True, help="Chat username/alias as registered in DB (e.g. myfamily)")
+parser.add_argument("--username", required=False, help="Chat username/alias as registered in DB (e.g. myfamily)")
 parser.add_argument("--limit",    default=0, type=int, help="Max messages to fetch (0 = all)")
+parser.add_argument("--reimport", action="store_true", help="Delete chat messages first and import from the beginning")
 parser.add_argument("--debug",    action="store_true", help="Enable debug logs")
 args = parser.parse_args()
 
@@ -50,14 +58,6 @@ logsetup.setup_logger("import_history")
 
 limit = args.limit or None
 LOCAL_TZ = datetime.now().astimezone().tzinfo or timezone.utc
-
-chat = db_chats.chat_get_by_username(args.username)
-if not chat:
-    logger.error(f"Chat with username '{args.username}' not found. Register it first with add_chat.py")
-    sys.exit(1)
-
-chat_id = chat["chat_id"]
-logger.info(f"Found chat: {chat['title']!r} ({chat_id}) for username '{args.username}'")
 
 
 # ---------------------------------------------------------------------------
@@ -120,6 +120,48 @@ def _tl_extract_text(msg) -> str | None:
     return None
 
 
+def _tl_extract_service_payload(msg) -> tuple[str, dict]:
+    action = msg.action
+    if not action:
+        return "", {}
+
+    action_type = type(action).__name__
+    payload: dict = {"action_type": action_type}
+
+    if isinstance(action, MessageActionChatAddUser):
+        user_ids = list(getattr(action, "users", []) or [])
+        payload["user_ids"] = user_ids
+        text = f"SERVICE: users_added user_ids={','.join(str(u) for u in user_ids)}"
+        return text, payload
+
+    if isinstance(action, MessageActionChatDeleteUser):
+        user_id = getattr(action, "user_id", None)
+        payload["user_id"] = user_id
+        return f"SERVICE: user_left user_id={user_id}", payload
+
+    if isinstance(action, MessageActionChatJoinedByLink):
+        inviter_id = getattr(action, "inviter_id", None)
+        payload["inviter_id"] = inviter_id
+        return f"SERVICE: joined_by_link inviter_id={inviter_id}", payload
+
+    if isinstance(action, MessageActionChatJoinedByRequest):
+        return "SERVICE: joined_by_request", payload
+
+    if isinstance(action, MessageActionChatCreate):
+        title = getattr(action, "title", None)
+        user_ids = list(getattr(action, "users", []) or [])
+        payload["title"] = title
+        payload["user_ids"] = user_ids
+        return f"SERVICE: chat_created title={title!r} user_ids={','.join(str(u) for u in user_ids)}", payload
+
+    if isinstance(action, MessageActionChatEditTitle):
+        title = getattr(action, "title", None)
+        payload["title"] = title
+        return f"SERVICE: chat_title_changed title={title!r}", payload
+
+    return f"SERVICE: {action_type}", payload
+
+
 def _sender_info(msg) -> tuple[int | None, str | None, str | None]:
     user_id    = None
     username   = None
@@ -144,7 +186,7 @@ def _to_local_datetime(dt: datetime) -> datetime:
     return dt.astimezone(LOCAL_TZ)
 
 
-def _save_single(msg) -> None:
+def _save_single(chat_id: int, msg) -> None:
     local_date = _to_local_datetime(msg.date)
     user_id, username, first_name = _sender_info(msg)
     logger.debug(
@@ -173,7 +215,40 @@ def _save_single(msg) -> None:
     )
 
 
-def _save_group(msgs: list) -> None:
+def _save_service(chat_id: int, msg) -> None:
+    local_date = _to_local_datetime(msg.date)
+    user_id, username, first_name = _sender_info(msg)
+    service_text, service_payload = _tl_extract_service_payload(msg)
+
+    logger.debug(
+        "Import service message: message_id={}, date={}, username={}, action={}",
+        msg.id,
+        local_date.isoformat(),
+        username,
+        service_payload.get("action_type"),
+    )
+
+    if user_id:
+        last_name = getattr(msg.sender, "last_name", None) if msg.sender else None
+        db_members.member_upsert(chat_id, user_id, username, first_name, last_name)
+
+    db_messages.message_upsert(
+        chat_id             = chat_id,
+        message_id          = msg.id,
+        user_id             = user_id,
+        username            = username,
+        first_name          = first_name,
+        text                = service_text or "SERVICE: unknown_action",
+        date                = local_date,
+        reply_to_message_id = _reply_to_id(msg),
+        has_media_group     = False,
+        media_group_id      = None,
+        media_type          = "service",
+        extra_data          = {"service": service_payload},
+    )
+
+
+def _save_group(chat_id: int, msgs: list) -> None:
     """Схлопывает media group в одну запись и сохраняет в БД (AS IS из PRM2)."""
     msgs_sorted  = sorted(msgs, key=lambda m: m.id)
     first        = msgs_sorted[0]
@@ -238,33 +313,62 @@ client = TelegramClient(
 
 async def _run_import() -> None:
     await client.start()
-
-    logger.info(f"Fetching entity for chat_id={chat_id}")
-    entity = await client.get_entity(chat_id)
-
-    min_id = db_messages.messages_max_id(chat_id) or 0
-    if min_id:
-        logger.info(f"Incremental mode: fetching messages with id > {min_id}")
+    if args.username:
+        chat = db_chats.chat_get_by_username(args.username)
+        if not chat:
+            logger.error(f"Chat with username '{args.username}' not found. Register it first with add_chat.py")
+            await client.disconnect()
+            sys.exit(1)
+        chats = [chat]
     else:
-        logger.info("Full import: no messages in DB yet")
-    logger.info(f"Fetching messages, limit={limit or 'all'}")
+        chats = db_chats.chats_list()
+        if not chats:
+            logger.error("No registered chats found in DB. Add chats first with chat_add.py")
+            await client.disconnect()
+            sys.exit(1)
 
-    raw_count = 0
-    saved_singles = 0
-    saved_groups = 0
+    async def _import_one_chat(chat: dict) -> None:
+        chat_id = chat["chat_id"]
+        chat_username = chat.get("username") or "—"
+        chat_title = chat.get("title") or str(chat_id)
+        logger.info(f"Start import for chat: {chat_title!r} ({chat_id}), username={chat_username!r}")
 
-    pending_group: list = []
-    pending_group_id: int | None = None
+        entity = await client.get_entity(chat_id)
+        if args.reimport:
+            deleted = db_messages.messages_delete_by_chat(chat_id)
+            logger.info(f"Reimport mode for chat_id={chat_id}: deleted {deleted} existing messages")
+            min_id = 0
+        else:
+            min_id = db_messages.messages_max_id(chat_id) or 0
+        if min_id and not args.reimport:
+            logger.info(f"Incremental mode for chat_id={chat_id}: fetching messages with id > {min_id}")
+        else:
+            logger.info(f"Full import for chat_id={chat_id}: no messages in DB yet")
+        logger.info(f"Fetching messages for chat_id={chat_id}, limit={limit or 'all'}")
 
-    def _flush_group() -> int:
-        if not pending_group:
-            return 0
-        _save_group(pending_group)
-        return 1
+        raw_count = 0
+        saved_singles = 0
+        saved_groups = 0
 
-    try:
+        pending_group: list = []
+        pending_group_id: int | None = None
+
+        def _flush_group() -> int:
+            if not pending_group:
+                return 0
+            _save_group(chat_id, pending_group)
+            return 1
+
         async for msg in client.iter_messages(entity, limit=limit, reverse=True, min_id=min_id):
-            if msg.action or not msg.id:
+            if not msg.id:
+                continue
+            if msg.action:
+                saved_groups += _flush_group()
+                pending_group.clear()
+                pending_group_id = None
+                _save_service(chat_id, msg)
+                saved_singles += 1
+                raw_count += 1
                 continue
 
             if msg.grouped_id:
@@ -279,25 +383,28 @@ async def _run_import() -> None:
                 saved_groups += _flush_group()
                 pending_group.clear()
                 pending_group_id = None
-                _save_single(msg)
+                _save_single(chat_id, msg)
                 saved_singles += 1
 
             raw_count += 1
             if raw_count % 1000 == 0:
                 logger.info(
-                    f"  processed {raw_count} messages "
+                    f"  chat_id={chat_id}: processed {raw_count} messages "
                     f"(singles={saved_singles}, groups={saved_groups})..."
                 )
 
         saved_groups += _flush_group()
+        total = db_messages.messages_count(chat_id)
+        logger.info(
+            f"Done for chat_id={chat_id}. raw={raw_count}, singles={saved_singles}, groups={saved_groups}. "
+            f"Total in DB for this chat: {total}"
+        )
+
+    try:
+        for chat in chats:
+            await _import_one_chat(chat)
     finally:
         await client.disconnect()
-
-    total = db_messages.messages_count(chat_id)
-    logger.info(
-        f"Done. raw={raw_count}, singles={saved_singles}, groups={saved_groups}. "
-        f"Total in DB for this chat: {total}"
-    )
 
 
 if __name__ == "__main__":

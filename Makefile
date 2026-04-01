@@ -7,6 +7,19 @@ PYTHONPATH = src
 db-init:
 	PYTHONPATH=$(PYTHONPATH) psql -U AIAskChatBot -d AIAskChatDB -f sql/schema.sql
 
+db-migrate-init:
+	PYTHONPATH=$(PYTHONPATH) bin/db_migrate.py --init-migrations
+
+db-migrate-list:
+	PYTHONPATH=$(PYTHONPATH) bin/db_migrate.py --list
+
+db-migrate-new:
+	@test -n "$(name)" || (echo 'Usage: make db-migrate-new name=create-user-dialogs' && exit 1)
+	PYTHONPATH=$(PYTHONPATH) bin/db_migrate.py --new $(name)
+
+db-migrate:
+	PYTHONPATH=$(PYTHONPATH) bin/db_migrate.py --migrate
+
 # --- Запуск ---
 
 bot:

@@ -152,3 +152,11 @@ def delete(query: Query, params: Params = None) -> int:
         return cur.rowcount
     finally:
         cur.close()
+
+
+def rollback() -> None:
+    connection = get_connection()
+    try:
+        connection.rollback()
+    except Exception as exc:
+        logger.warning("DB rollback failed: {}", exc)
