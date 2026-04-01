@@ -44,6 +44,16 @@ add-chat:
 	@test -n "$(USERNAME)" || (echo 'Usage: make add-chat CHAT_ID=-100123456789 USERNAME=myfamily' && exit 1)
 	PYTHONPATH=$(PYTHONPATH) bin/add_chat.py --chat-id $(CHAT_ID) --username $(USERNAME) $(if $(TITLE),--title "$(TITLE)",)
 
+# Отладка: задать вопрос к чату из командной строки:
+#   make ask USERNAME=myfamily Q="Что решили по бюджету вчера?"
+#   make ask USERNAME=myfamily PERIOD="последняя неделя" Q="Кто чаще всего писал?"
+Q      ?=
+PERIOD ?=
+ask:
+	@test -n "$(USERNAME)" || (echo 'Usage: make ask USERNAME=myfamily Q="вопрос"' && exit 1)
+	@test -n "$(Q)"        || (echo 'Usage: make ask USERNAME=myfamily Q="вопрос"' && exit 1)
+	PYTHONPATH=$(PYTHONPATH) bin/chat_answer.py --username $(USERNAME) $(if $(PERIOD),--period "$(PERIOD)",) "$(Q)"
+
 # --- Тесты ---
 
 test:
