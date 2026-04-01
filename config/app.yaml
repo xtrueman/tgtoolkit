@@ -3,3 +3,7 @@ logging:
   rotation: "10 MB"
   retention: "7 days"
   loglevel: "info"
+
+proxy:
+  enabled: false
+  url: ""

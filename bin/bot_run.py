@@ -30,7 +30,16 @@ async def error_handler(update: object, context) -> None:
     logger.error(f"Bot error: {context.error}", exc_info=context.error)
 
 
-app = Application.builder().token(cfg.telegram.bot_token).build()
+proxy_cfg = cfg.get("proxy", {})
+proxy_enabled = bool(proxy_cfg.get("enabled"))
+proxy_url = str(proxy_cfg.get("url") or "").strip()
+
+builder = Application.builder().token(cfg.telegram.bot_token)
+if proxy_enabled and proxy_url:
+    logger.info(f"Telegram proxy enabled: {proxy_url}")
+    builder = builder.proxy(proxy_url).get_updates_proxy(proxy_url)
+
+app = builder.build()
 
 # --- Личные сообщения ---
 app.add_handler(CommandHandler("start",      bot_handlers.cmd_start,      filters=filters.ChatType.PRIVATE))
