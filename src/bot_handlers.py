@@ -13,6 +13,7 @@ Mediagroup (альбомы) буферизуются и схлопываются
 """
 
 import asyncio
+import html
 import re
 
 from loguru import logger
@@ -48,27 +49,102 @@ def _get_user_period(chat_id: int, user_id: int) -> str:
     return query_engine.normalize_period_text(period)
 
 
+def _sanitize_html(text: str) -> str:
+    """Безопасная нормализация HTML для Telegram.
+
+    1) Внутри <code>/<pre> экранирует спецсимволы.
+    2) Весь остальной текст экранирует полностью.
+    3) Возвращает только whitelist тегов без атрибутов.
+    """
+    protected_blocks: dict[str, str] = {}
+
+    def protect_code_block(m: re.Match) -> str:
+        tag = m.group(1).lower()
+        inner = html.escape(m.group(2), quote=False)
+        key = f"@@TG_PROTECTED_{len(protected_blocks)}@@"
+        protected_blocks[key] = f"<{tag}>{inner}</{tag}>"
+        return key
+
+    text = re.sub(
+        r"<(code|pre)(?:\s+[^>]*)?>(.*?)</\1>",
+        protect_code_block,
+        text,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+
+    def protect_anchor(m: re.Match) -> str:
+        attrs = m.group(1) or ""
+        inner = m.group(2) or ""
+        href_match = re.search(
+            r'href\s*=\s*("([^"]*)"|\'([^\']*)\'|([^\s>]+))',
+            attrs,
+            flags=re.IGNORECASE,
+        )
+        if not href_match:
+            return html.escape(inner, quote=False)
+
+        href = href_match.group(2) or href_match.group(3) or href_match.group(4) or ""
+        href = href.strip()
+        if not re.match(r"^(https?://|tg://)", href, flags=re.IGNORECASE):
+            return html.escape(inner, quote=False)
+
+        href_safe = html.escape(href, quote=True)
+        inner_safe = html.escape(inner, quote=False)
+        key = f"@@TG_PROTECTED_{len(protected_blocks)}@@"
+        protected_blocks[key] = f'<a href="{href_safe}">{inner_safe}</a>'
+        return key
+
+    text = re.sub(
+        r"<a([^>]*)>(.*?)</a>",
+        protect_anchor,
+        text,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+
+    text = html.escape(text, quote=False)
+
+    allowed_tags = ("b", "strong", "i", "em", "u", "s", "strike", "del", "blockquote")
+    for tag in allowed_tags:
+        text = text.replace(f"&lt;{tag}&gt;", f"<{tag}>")
+        text = text.replace(f"&lt;/{tag}&gt;", f"</{tag}>")
+
+    for key, value in protected_blocks.items():
+        text = text.replace(html.escape(key, quote=False), value)
+
+    return text
+
+
+def _split_reply_text(text: str, limit: int = 3800) -> list[str]:
+    parts: list[str] = []
+    rest = text
+
+    while len(rest) > limit:
+        split_at = rest.rfind("\n\n", 0, limit)
+        if split_at < limit // 2:
+            split_at = rest.rfind("\n", 0, limit)
+        if split_at < limit // 2:
+            split_at = limit
+        parts.append(rest[:split_at].rstrip())
+        rest = rest[split_at:].lstrip("\n")
+
+    if rest:
+        parts.append(rest)
+
+    return parts
+
+
 async def _reply(update: Update, text: str) -> None:
     await update.message.reply_text(text, parse_mode=None)
 
 
 async def _reply_html(update: Update, text: str) -> None:
     """Отправить ответ с HTML-форматированием. Длинные сообщения разбиваются на части."""
-    limit = 4096
-    parts = []
-    while len(text) > limit:
-        split_at = text.rfind("\n", 0, limit)
-        if split_at <= 0:
-            split_at = limit
-        parts.append(text[:split_at])
-        text = text[split_at:].lstrip("\n")
-    parts.append(text)
-
-    for part in parts:
+    for raw_part in _split_reply_text(text):
+        part = _sanitize_html(raw_part)
         try:
             await update.message.reply_text(part, parse_mode="HTML")
         except Exception:
-            await update.message.reply_text(part, parse_mode=None)
+            await update.message.reply_text(html.unescape(part), parse_mode=None)
 
 
 def _is_bot_mentioned(update: Update, bot_username: str) -> bool:

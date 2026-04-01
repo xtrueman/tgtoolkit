@@ -115,6 +115,11 @@ async def llm_request(
         "messages": messages,
         "temperature": temperature,
     }
+    request_bytes = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+    logger.info(
+        "LLM request: model={}, messages={}, request_bytes={}",
+        model, len(messages), request_bytes,
+    )
 
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
@@ -125,7 +130,16 @@ async def llm_request(
             )
             response.raise_for_status()
             response_text = response.json()["choices"][0]["message"]["content"].strip()
+            response_bytes = len(response_text.encode("utf-8"))
+            logger.info(
+                "LLM response: model={}, response_bytes={}",
+                model, response_bytes,
+            )
     except Exception as err:
+        logger.warning(
+            "LLM response error: model={}, error={}",
+            model, err.__class__.__name__,
+        )
         _log_llm_error(err)
         raise
 

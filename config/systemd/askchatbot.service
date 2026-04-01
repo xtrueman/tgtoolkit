@@ -1,0 +1,20 @@
+[Unit]
+Description=AskChatBot Telegram service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=askchatbot
+Group=askchatbot
+WorkingDirectory=/srv/askchatbot
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/srv/askchatbot/.venv/bin/python /srv/askchatbot/bin/bot_run.py
+Restart=always
+RestartSec=5
+TimeoutStartSec=60
+TimeoutStopSec=30
+KillSignal=SIGINT
+
+[Install]
+WantedBy=multi-user.target
