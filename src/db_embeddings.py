@@ -108,3 +108,22 @@ def embeddings_missing_count(chat_id: int) -> int:
         """,
         (chat_id,),
     )
+
+
+def embeddings_coverage(chat_id: int) -> dict[str, int]:
+    row = pgconn.select_one(
+        """
+        SELECT
+            COUNT(*) FILTER (WHERE m.text IS NOT NULL AND m.text <> '')::bigint AS total_messages,
+            COUNT(e.message_id) FILTER (WHERE e.message_id IS NOT NULL)::bigint AS embedded_messages
+        FROM messages m
+        LEFT JOIN message_embeddings e
+            ON e.chat_id = m.chat_id AND e.message_id = m.message_id
+         WHERE m.chat_id = %s
+        """,
+        (chat_id,),
+    )
+    return {
+        "total_messages": int(row["total_messages"] or 0),
+        "embedded_messages": int(row["embedded_messages"] or 0),
+    }
