@@ -15,6 +15,7 @@ import argparse
 import asyncio
 import sys
 from datetime import datetime, timezone
+from urllib.parse import urlparse
 
 sys.path.insert(0, "src")
 
@@ -304,15 +305,54 @@ def _save_group(chat_id: int, msgs: list) -> None:
 # ---------------------------------------------------------------------------
 
 telethon_cfg = cfg.telegram.telethon
-client = TelegramClient(
-    StringSession(telethon_cfg.session_string),
-    int(telethon_cfg.api_id),
-    telethon_cfg.api_hash,
-)
 
 
 async def _run_import() -> None:
-    await client.start()
+    proxy_cfg = cfg.get("proxy", {})
+    proxy_url = str(proxy_cfg.get("url") or "").strip()
+    proxy_enabled = bool(proxy_cfg.get("enabled") and proxy_url)
+
+    if not proxy_enabled:
+        logger.info("Telegram proxy disabled for chat import (cfg.proxy.enabled=false)")
+        client = TelegramClient(
+            StringSession(telethon_cfg.session_string),
+            int(telethon_cfg.api_id),
+            telethon_cfg.api_hash,
+        )
+    else:
+        parsed = urlparse(proxy_url)
+        if not parsed.hostname or not parsed.port:
+            logger.error(f"Invalid telegram proxy url in config: {proxy_url!r}")
+            raise RuntimeError(f"Invalid proxy url: {proxy_url!r}")
+
+        scheme = parsed.scheme.lower()
+        if scheme.startswith("http"):
+            proxy = ("http", parsed.hostname, parsed.port)
+        elif scheme.startswith("socks5"):
+            proxy = ("socks5", parsed.hostname, parsed.port)
+        elif scheme.startswith("socks4"):
+            proxy = ("socks4", parsed.hostname, parsed.port)
+        else:
+            logger.error(f"Unsupported proxy scheme for Telethon: {scheme!r}")
+            raise RuntimeError(f"Unsupported proxy scheme: {scheme!r}")
+
+        logger.info(f"Telegram proxy enabled: {proxy_url}")
+        client = TelegramClient(
+            StringSession(telethon_cfg.session_string),
+            int(telethon_cfg.api_id),
+            telethon_cfg.api_hash,
+            proxy=proxy,
+        )
+
+    try:
+        await client.start()
+    except Exception as exc:
+        logger.error(
+            f"Failed to connect TelegramClient for import. proxy_enabled={proxy_enabled}, url={proxy_url!r}",
+            exc_info=exc,
+        )
+        raise
+
     if args.username:
         chat = db_chats.chat_get_by_username(args.username)
         if not chat:
