@@ -7,3 +7,10 @@ logging:
 proxy:
   enabled: false
   url: ""
+  type: "http"   # http|socks4|socks5|mtproto
+  host: ""
+  port: 443
+  secret: ""
+  mtproto_host: ""
+  mtproto_port: 443
+  mtproto_secret: ""

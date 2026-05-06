@@ -16,6 +16,7 @@ import asyncio
 import sys
 from datetime import datetime, timezone
 from urllib.parse import urlparse
+from telethon.network import connection
 
 sys.path.insert(0, "src")
 
@@ -307,42 +308,72 @@ def _save_group(chat_id: int, msgs: list) -> None:
 telethon_cfg = cfg.telegram.telethon
 
 
-async def _run_import() -> None:
+def _build_telethon_client():
     proxy_cfg = cfg.get("proxy", {})
     proxy_url = str(proxy_cfg.get("url") or "").strip()
-    proxy_enabled = bool(proxy_cfg.get("enabled") and proxy_url)
+    proxy_enabled = bool(proxy_cfg.get("enabled"))
 
     if not proxy_enabled:
-        logger.info("Telegram proxy disabled for chat import (cfg.proxy.enabled=false)")
-        client = TelegramClient(
+        return TelegramClient(
             StringSession(telethon_cfg.session_string),
             int(telethon_cfg.api_id),
             telethon_cfg.api_hash,
         )
+
+    proxy_type = str(proxy_cfg.get("type") or "").strip().lower()
+    if proxy_type == "mtproto":
+        mt_host = str(proxy_cfg.get("mtproto_host") or "").strip() or str(proxy_cfg.get("host") or "").strip()
+        mt_port = int(proxy_cfg.get("mtproto_port") or proxy_cfg.get("port") or 0)
+        mt_secret = str(proxy_cfg.get("mtproto_secret") or proxy_cfg.get("secret") or "").strip()
+
+        if not mt_host or not mt_port or not mt_secret:
+            logger.error("MTProto proxy requires host, port and secret")
+            raise RuntimeError("Invalid MTProto proxy config")
+
+        logger.info(f"Telegram MTProto proxy enabled: {mt_host}:{mt_port}")
+        return TelegramClient(
+            StringSession(telethon_cfg.session_string),
+            int(telethon_cfg.api_id),
+            telethon_cfg.api_hash,
+            connection=connection.ConnectionTcpMTProxyAbridged,
+            proxy=(mt_host, mt_port, mt_secret),
+        )
+
+    if not proxy_url:
+        logger.info("Telegram proxy disabled for chat import (cfg.proxy.enabled=false or missing url)")
+        return TelegramClient(
+            StringSession(telethon_cfg.session_string),
+            int(telethon_cfg.api_id),
+            telethon_cfg.api_hash,
+        )
+
+    parsed = urlparse(proxy_url)
+    if not parsed.hostname or not parsed.port:
+        logger.error(f"Invalid telegram proxy url in config: {proxy_url!r}")
+        raise RuntimeError(f"Invalid proxy url: {proxy_url!r}")
+
+    scheme = parsed.scheme.lower()
+    if scheme.startswith("http"):
+        proxy = ("http", parsed.hostname, parsed.port)
+    elif scheme.startswith("socks5"):
+        proxy = ("socks5", parsed.hostname, parsed.port)
+    elif scheme.startswith("socks4"):
+        proxy = ("socks4", parsed.hostname, parsed.port)
     else:
-        parsed = urlparse(proxy_url)
-        if not parsed.hostname or not parsed.port:
-            logger.error(f"Invalid telegram proxy url in config: {proxy_url!r}")
-            raise RuntimeError(f"Invalid proxy url: {proxy_url!r}")
+        logger.error(f"Unsupported proxy scheme for Telethon: {scheme!r}")
+        raise RuntimeError(f"Unsupported proxy scheme: {scheme!r}")
 
-        scheme = parsed.scheme.lower()
-        if scheme.startswith("http"):
-            proxy = ("http", parsed.hostname, parsed.port)
-        elif scheme.startswith("socks5"):
-            proxy = ("socks5", parsed.hostname, parsed.port)
-        elif scheme.startswith("socks4"):
-            proxy = ("socks4", parsed.hostname, parsed.port)
-        else:
-            logger.error(f"Unsupported proxy scheme for Telethon: {scheme!r}")
-            raise RuntimeError(f"Unsupported proxy scheme: {scheme!r}")
+    logger.info(f"Telegram proxy enabled: {proxy_url}")
+    return TelegramClient(
+        StringSession(telethon_cfg.session_string),
+        int(telethon_cfg.api_id),
+        telethon_cfg.api_hash,
+        proxy=proxy,
+    )
 
-        logger.info(f"Telegram proxy enabled: {proxy_url}")
-        client = TelegramClient(
-            StringSession(telethon_cfg.session_string),
-            int(telethon_cfg.api_id),
-            telethon_cfg.api_hash,
-            proxy=proxy,
-        )
+
+async def _run_import() -> None:
+    client = _build_telethon_client()
 
     try:
         await client.start()
