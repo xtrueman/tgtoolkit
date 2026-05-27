@@ -189,7 +189,7 @@ def _media_group_payload(messages: list[object]) -> dict[str, object]:
                 "media_type": tg_utils.extract_media_type(msg),
             }
             for msg in sorted(messages, key=lambda item: int(getattr(item, "id", 0)))
-            if getattr(item, "id", None) is not None
+            if getattr(msg, "id", None) is not None
         ]
     }
 
