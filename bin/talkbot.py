@@ -46,6 +46,7 @@ else:
     raise RuntimeError("talkbot.telegram_ids must be a number or a list of numbers")
 
 ALLOWED_TELEGRAM_IDS: list[int] = [int(tid) for tid in telegram_ids_iterable]
+LAST_IMPORT_MESSAGE_DATE: str | None = None
 HISTORY_LIMIT = max(1, int(talkbot_cfg.get("max_history", 24)))
 SYSTEM_PROMPT = talkbot_cfg.get(
     "system_prompt",
@@ -199,6 +200,20 @@ def _resolve_reply_entry_id(chat_id: int, reply_to_message_id: int | None) -> in
     return db_personal_messages.personal_message_get_id_by_telegram_message(chat_id, int(reply_to_message_id))
 
 
+def _progress_on_import_message(message_date: datetime | None) -> None:
+    global LAST_IMPORT_MESSAGE_DATE
+    current_date = message_date.date().isoformat() if isinstance(message_date, datetime) else None
+    if not current_date:
+        return
+    if current_date != LAST_IMPORT_MESSAGE_DATE:
+        if LAST_IMPORT_MESSAGE_DATE is None:
+            print(current_date, end="", flush=True)
+        else:
+            print(f"\n{current_date}", end="", flush=True)
+        LAST_IMPORT_MESSAGE_DATE = current_date
+    print(".", end="", flush=True)
+
+
 async def _handle_new_message(event) -> None:
     if not event.is_private:
         return
@@ -279,6 +294,8 @@ if not ARGS.import_history and not ARGS.summarize_history:
 async def main():
     if ARGS.import_history:
         logger.info("Starting Telegram session for talkbot import-history")
+        global LAST_IMPORT_MESSAGE_DATE
+        LAST_IMPORT_MESSAGE_DATE = None
         try:
             await client.start()
             logger.info("Telegram session started for talkbot import-history")
@@ -286,12 +303,11 @@ async def main():
             logger.exception("Failed to start Telegram session for talkbot import-history")
             raise
         logger.info("Starting talkbot import-history mode")
-        text_sink = lambda: print(".", end="", flush=True)
         results = await import_history.run_import_history(
             client,
             ALLOWED_TELEGRAM_IDS,
             audio_cfg,
-            on_text_message=text_sink,
+            on_text_message=_progress_on_import_message,
             on_media_info=lambda line: print(line, flush=True),
             on_media_result=lambda line: print(line, flush=True),
         )

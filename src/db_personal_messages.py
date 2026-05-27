@@ -1,5 +1,6 @@
 """Функции для работы с таблицей personal_messages."""
 
+import json
 from datetime import datetime
 from typing import Any
 
@@ -29,16 +30,28 @@ def personal_message_add(
     message_text: str,
     reply_to_message_id: int | None = None,
     reply_to_id: int | None = None,
+    has_media_group: bool = False,
+    media_group_id: str | None = None,
+    media_type: str | None = None,
+    extra_data: dict | None = None,
 ) -> int:
+    extra_data_json = json.dumps(extra_data, ensure_ascii=False) if extra_data else None
     inserted_id = pgconn.insert(
         """
         INSERT INTO personal_messages (
-            telegram_id, chat_id, telegram_message_id, role,
-            message_text, reply_to_message_id, reply_to_id
+            telegram_id, chat_id, telegram_message_id, role, message_text,
+            reply_to_message_id, reply_to_id, has_media_group, media_group_id,
+            media_type, extra_data
         )
-        VALUES (%s, %s, %s, %s, %s, %s, %s)
-        ON CONFLICT (chat_id, telegram_message_id)
-        DO NOTHING
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+        ON CONFLICT (chat_id, telegram_message_id) DO UPDATE
+        SET message_text       = EXCLUDED.message_text,
+            reply_to_message_id = EXCLUDED.reply_to_message_id,
+            reply_to_id         = EXCLUDED.reply_to_id,
+            has_media_group     = EXCLUDED.has_media_group,
+            media_group_id      = EXCLUDED.media_group_id,
+            media_type          = EXCLUDED.media_type,
+            extra_data          = EXCLUDED.extra_data
         RETURNING id
         """,
         (
@@ -49,6 +62,10 @@ def personal_message_add(
             message_text,
             reply_to_message_id,
             reply_to_id,
+            has_media_group,
+            media_group_id,
+            media_type,
+            extra_data_json,
         ),
     )
     if inserted_id is not None:
@@ -69,7 +86,8 @@ def personal_messages_get_recent(chat_id: int, telegram_id: int, limit: int = 30
     rows = pgconn.select_all(
         """
         SELECT id, telegram_id, chat_id, telegram_message_id, role, message_text,
-               reply_to_message_id, reply_to_id, created_at
+               reply_to_message_id, reply_to_id, has_media_group, media_group_id,
+               media_type, extra_data, created_at
           FROM personal_messages
          WHERE chat_id = %s
            AND telegram_id = %s
@@ -92,7 +110,8 @@ def personal_messages_get_all(
         rows = pgconn.select_all(
             """
             SELECT id, telegram_id, chat_id, telegram_message_id, role, message_text,
-                   reply_to_message_id, reply_to_id, created_at
+                   reply_to_message_id, reply_to_id, has_media_group, media_group_id,
+                   media_type, extra_data, created_at
               FROM personal_messages
              WHERE telegram_id = %s
              ORDER BY created_at, id
@@ -106,7 +125,8 @@ def personal_messages_get_all(
         return pgconn.select_all(
             """
             SELECT id, telegram_id, chat_id, telegram_message_id, role, message_text,
-                   reply_to_message_id, reply_to_id, created_at
+                   reply_to_message_id, reply_to_id, has_media_group, media_group_id,
+                   media_type, extra_data, created_at
               FROM personal_messages
              WHERE telegram_id = %s
                AND created_at >= %s
@@ -121,7 +141,8 @@ def personal_messages_get_all(
         return pgconn.select_all(
             """
             SELECT id, telegram_id, chat_id, telegram_message_id, role, message_text,
-                   reply_to_message_id, reply_to_id, created_at
+                   reply_to_message_id, reply_to_id, has_media_group, media_group_id,
+                   media_type, extra_data, created_at
               FROM personal_messages
              WHERE telegram_id = %s
                AND created_at <= %s
@@ -134,7 +155,8 @@ def personal_messages_get_all(
     return pgconn.select_all(
         """
         SELECT id, telegram_id, chat_id, telegram_message_id, role, message_text,
-               reply_to_message_id, reply_to_id, created_at
+               reply_to_message_id, reply_to_id, has_media_group, media_group_id,
+               media_type, extra_data, created_at
           FROM personal_messages
          WHERE telegram_id = %s
            AND created_at >= %s
@@ -170,7 +192,8 @@ def personal_messages_get_range(
         return pgconn.select_all(
             """
             SELECT id, telegram_id, chat_id, telegram_message_id, role, message_text,
-                   reply_to_message_id, reply_to_id, created_at
+                   reply_to_message_id, reply_to_id, has_media_group, media_group_id,
+                   media_type, extra_data, created_at
               FROM personal_messages
              WHERE chat_id = %s
                AND telegram_id = %s
@@ -183,7 +206,8 @@ def personal_messages_get_range(
     return pgconn.select_all(
         """
         SELECT id, telegram_id, chat_id, telegram_message_id, role, message_text,
-               reply_to_message_id, reply_to_id, created_at
+               reply_to_message_id, reply_to_id, has_media_group, media_group_id,
+               media_type, extra_data, created_at
           FROM personal_messages
          WHERE chat_id = %s
            AND telegram_id = %s

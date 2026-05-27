@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import tempfile
+from datetime import datetime
 from typing import Callable
 
 from loguru import logger
 
 import audio_decode
 import db_personal_messages
+import tg_utils
 
 
 def _media_label(message) -> str:
@@ -179,35 +181,73 @@ def _telegram_id_for_message(message, partner_telegram_id: int) -> int:
     return int(partner_telegram_id)
 
 
+def _media_group_payload(messages: list[object]) -> dict[str, object]:
+    return {
+        "media_group": [
+            {
+                "message_id": int(msg.id),
+                "media_type": tg_utils.extract_media_type(msg),
+            }
+            for msg in sorted(messages, key=lambda item: int(getattr(item, "id", 0)))
+            if getattr(item, "id", None) is not None
+        ]
+    }
+
+
+async def _extract_group_text(
+    messages: list[object],
+    audio_cfg: dict[str, object],
+    on_media_info: Callable[[str], None] | None = None,
+    on_media_result: Callable[[str], None] | None = None,
+) -> tuple[str, int]:
+    messages_sorted = sorted(messages, key=lambda item: int(getattr(item, "id", 0)))
+    for message in messages_sorted:
+        message_text_value = getattr(message, "message", None)
+        if message_text_value:
+            return str(message_text_value).strip(), 0
+    first = messages_sorted[0]
+    return await message_text(
+        first,
+        audio_cfg,
+        on_media_info=on_media_info,
+        on_media_result=on_media_result,
+    )
+
+
 async def import_user_history(
     client,
     partner_telegram_id: int,
     audio_cfg: dict[str, object],
-    on_text_message: Callable[[], None] | None = None,
+    on_text_message: Callable[[datetime | None], None] | None = None,
     on_media_info: Callable[[str], None] | None = None,
     on_media_result: Callable[[str], None] | None = None,
 ) -> int:
     entity = await client.get_entity(partner_telegram_id)
     total = 0
-    async for message in client.iter_messages(entity, limit=None, reverse=True):
+    pending_group: list[object] = []
+    pending_group_id: int | None = None
+
+    async def _import_single_message(message) -> int:
         telegram_message_id = int(message.id)
         chat_id = int(message.chat_id)
-        role = "bot" if bool(getattr(message, "out", False)) else "user"
-        if message.message and not message.media:
+        message_date = getattr(message, "date", None)
+        if message.message or message.media:
             if on_text_message is not None:
-                on_text_message()
-        text, decoded_chars = await message_text(
+                on_text_message(message_date)
+
+        text, _decoded_chars = await message_text(
             message,
             audio_cfg,
             on_media_info=on_media_info,
             on_media_result=on_media_result,
         )
         if not text and not message.media:
-            continue
+            return 0
 
         telegram_id_for_row = _telegram_id_for_message(message, partner_telegram_id)
         reply_to_message_id = getattr(message, "reply_to_msg_id", None)
         reply_to_id = _resolve_reply_entry_id(chat_id, reply_to_message_id)
+        role = "bot" if bool(getattr(message, "out", False)) else "user"
 
         inserted_id = db_personal_messages.personal_message_add(
             telegram_id=telegram_id_for_row,
@@ -217,9 +257,72 @@ async def import_user_history(
             message_text=text or _media_label(message),
             reply_to_message_id=reply_to_message_id,
             reply_to_id=reply_to_id,
+            has_media_group=False,
+            media_group_id=None,
+            media_type=tg_utils.extract_media_type(message),
+            extra_data=None,
         )
-        if inserted_id:
-            total += 1
+        return 1 if inserted_id else 0
+
+    async def _flush_group() -> int:
+        if not pending_group:
+            return 0
+
+        messages_sorted = sorted(pending_group, key=lambda item: int(getattr(item, "id", 0)))
+        first = messages_sorted[0]
+        text, _decoded_chars = await _extract_group_text(
+            messages_sorted,
+            audio_cfg,
+            on_media_info=on_media_info,
+            on_media_result=on_media_result,
+        )
+        if not text:
+            text = _media_label(first)
+
+        telegram_message_id = int(first.id)
+        chat_id = int(first.chat_id)
+        telegram_id_for_row = _telegram_id_for_message(first, partner_telegram_id)
+        reply_to_message_id = getattr(first, "reply_to_msg_id", None)
+        reply_to_id = _resolve_reply_entry_id(chat_id, reply_to_message_id)
+
+        inserted_id = db_personal_messages.personal_message_add(
+            telegram_id=telegram_id_for_row,
+            chat_id=chat_id,
+            telegram_message_id=telegram_message_id,
+            role="bot" if bool(getattr(first, "out", False)) else "user",
+            message_text=text,
+            reply_to_message_id=reply_to_message_id,
+            reply_to_id=reply_to_id,
+            has_media_group=True,
+            media_group_id=str(first.grouped_id) if getattr(first, "grouped_id", None) else None,
+            media_type=tg_utils.extract_media_type(first),
+            extra_data=_media_group_payload(messages_sorted),
+        )
+
+        pending_group.clear()
+        return 1 if inserted_id else 0
+
+    async for message in client.iter_messages(entity, limit=None, reverse=True):
+        if message.message or message.media:
+            message_date = getattr(message, "date", None)
+            if on_text_message is not None:
+                on_text_message(message_date)
+
+        if getattr(message, "grouped_id", None):
+            if pending_group_id == int(message.grouped_id):
+                pending_group.append(message)
+            else:
+                total += await _flush_group()
+                pending_group = [message]
+                pending_group_id = int(message.grouped_id)
+            continue
+
+        total += await _flush_group()
+        pending_group_id = None
+        total += await _import_single_message(message)
+
+    total += await _flush_group()
+
     logger.info("Imported messages for telegram_id={}", partner_telegram_id)
     return total
 
@@ -228,7 +331,7 @@ async def run_import_history(
     client,
     telegram_ids: list[int],
     audio_cfg: dict[str, object],
-    on_text_message: Callable[[], None] | None = None,
+    on_text_message: Callable[[datetime | None], None] | None = None,
     on_media_info: Callable[[str], None] | None = None,
     on_media_result: Callable[[str], None] | None = None,
 ) -> dict[int, int]:
