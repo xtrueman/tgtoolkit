@@ -68,20 +68,33 @@ if not str(audio_cfg.get("model") or "").strip():
 def _build_telethon_client():
     telethon_cfg = cfg.telegram.telethon
     proxy_cfg = cfg.get("proxy", {})
+    proxy_url = str(proxy_cfg.get("url") or "").strip()
+    mtproto_host = str(proxy_cfg.get("mtproto_host") or "").strip() or str(proxy_cfg.get("host") or "").strip()
+    mtproto_port = int(proxy_cfg.get("mtproto_port") or proxy_cfg.get("port") or 0)
+    mtproto_secret = str(proxy_cfg.get("mtproto_secret") or proxy_cfg.get("secret") or "").strip()
     proxy_enabled = bool(proxy_cfg.get("enabled"))
-    if not proxy_enabled:
-        logger.info("Proxy disabled in config, using direct Telegram connection")
+    if not (
+        proxy_enabled
+        or bool(proxy_url)
+        or (bool(mtproto_host) and bool(mtproto_port) and bool(mtproto_secret))
+    ):
+        logger.info("No proxy settings in config, using direct Telegram connection")
         return TelegramClient(
             StringSession(telethon_cfg.session_string),
             int(telethon_cfg.api_id),
             telethon_cfg.api_hash,
         )
 
+    if proxy_enabled:
+        logger.info("Proxy explicitly enabled in config")
+    else:
+        logger.info("Proxy settings detected in config, auto-enabling proxy for talkbot")
+
     proxy_type = str(proxy_cfg.get("type") or "").strip().lower()
-    if proxy_type == "mtproto":
-        mt_host = str(proxy_cfg.get("mtproto_host") or "").strip() or str(proxy_cfg.get("host") or "").strip()
-        mt_port = int(proxy_cfg.get("mtproto_port") or proxy_cfg.get("port") or 0)
-        mt_secret = str(proxy_cfg.get("mtproto_secret") or proxy_cfg.get("secret") or "").strip()
+    if proxy_type == "mtproto" or (not proxy_type and (mtproto_host and mtproto_port and mtproto_secret)):
+        mt_host = mtproto_host
+        mt_port = mtproto_port
+        mt_secret = mtproto_secret
         if not (mt_host and mt_port and mt_secret):
             raise RuntimeError("MTProto proxy requires host/port/secret")
         logger.info("Using MTProto proxy for talkbot: {}:{}", mt_host, mt_port)
