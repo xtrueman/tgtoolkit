@@ -115,20 +115,76 @@ def _sanitize_html(text: str) -> str:
 
 
 def _split_reply_text(text: str, limit: int = 3800) -> list[str]:
+    if not text:
+        return []
+
+    token_re = re.compile(r"<[^>]+>|[^<]+", re.DOTALL)
+    tag_re = re.compile(r"^<\\s*/?\\s*([a-zA-Z0-9]+)(?:\\s+[^>]*)?>$")
+
+    open_tags: list[tuple[str, str]] = []
     parts: list[str] = []
-    rest = text
+    current = ""
 
-    while len(rest) > limit:
-        split_at = rest.rfind("\n\n", 0, limit)
-        if split_at < limit // 2:
-            split_at = rest.rfind("\n", 0, limit)
-        if split_at < limit // 2:
-            split_at = limit
-        parts.append(rest[:split_at].rstrip())
-        rest = rest[split_at:].lstrip("\n")
+    def _open_tags_markup(tags: list[tuple[str, str]]) -> str:
+        return "".join(open_tag for _, open_tag in tags)
 
-    if rest:
-        parts.append(rest)
+    def _close_tags_markup(tags: list[tuple[str, str]]) -> str:
+        return "".join(f"</{tag}>" for tag, _ in reversed(tags))
+
+    def _can_take(token: str) -> bool:
+        return len(current) + len(token) <= limit
+
+    def _flush_current() -> None:
+        nonlocal current
+        if not current:
+            return
+        parts.append(current + _close_tags_markup(open_tags))
+        current = _open_tags_markup(open_tags)
+
+    def _update_stack(token: str) -> None:
+        match = tag_re.match(token)
+        if not match:
+            return
+        tag = match.group(1).lower()
+        if token.startswith("</"):
+            if open_tags and open_tags[-1][0] == tag:
+                open_tags.pop()
+            return
+        if token.endswith("/>"):
+            return
+        open_tags.append((tag, token))
+
+    for token_match in token_re.finditer(text):
+        token = token_match.group(0)
+        if token.startswith("<"):
+            if not _can_take(token):
+                _flush_current()
+                if not _can_take(token):
+                    # Защитный путь: для очень длинного токена лучше отправить как есть,
+                    # чем потерять структуру.
+                    parts.append(token)
+                    current = ""
+                    continue
+            current += token
+            _update_stack(token)
+            continue
+
+        text_pos = 0
+        while text_pos < len(token):
+            if not current:
+                current = _open_tags_markup(open_tags)
+            available = limit - len(current)
+            if available <= 0:
+                _flush_current()
+                available = limit - len(current)
+            take = token[text_pos : text_pos + available]
+            current += take
+            text_pos += available
+            if text_pos < len(token):
+                _flush_current()
+
+    if current:
+        parts.append(current + _close_tags_markup(open_tags))
 
     return parts
 
@@ -139,8 +195,9 @@ async def _reply(update: Update, text: str) -> None:
 
 async def _reply_html(update: Update, text: str) -> None:
     """Отправить ответ с HTML-форматированием. Длинные сообщения разбиваются на части."""
-    for raw_part in _split_reply_text(text):
-        part = _sanitize_html(raw_part)
+    safe = _sanitize_html(text)
+    for raw_part in _split_reply_text(safe):
+        part = raw_part
         try:
             await update.message.reply_text(part, parse_mode="HTML")
         except Exception:

@@ -6,3 +6,4 @@ loguru
 omegaconf
 sentence-transformers
 pgvector
+faster-whisper
