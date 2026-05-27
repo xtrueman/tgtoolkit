@@ -36,7 +36,17 @@ def _normalize_compute_type(compute_type: str, device: str) -> str:
     return "int8"
 
 
+def _normalize_model_name(model_name: str) -> str:
+    normalized = str(model_name or "").strip().lower()
+    if not normalized:
+        return "large-v3"
+    if normalized == "whisper-large-v3":
+        return "large-v3"
+    return normalized
+
+
 def _get_model(model_name: str, device: str, compute_type: str):
+    model_name = _normalize_model_name(model_name)
     model_key = (model_name, device, compute_type)
     if model_key in _MODEL_CACHE:
         return _MODEL_CACHE[model_key]
@@ -68,7 +78,7 @@ def transcribe_audio_file(
     beam_size: int = 5,
     max_segment_chars: int = 4000,
 ) -> str:
-    model_name = str(model_name or "").strip() or "whisper-large-v3"
+    model_name = _normalize_model_name(model_name)
     audio_file = Path(audio_path)
     if not audio_file.exists():
         raise FileNotFoundError(f"Audio file not found: {audio_file}")
@@ -116,4 +126,3 @@ async def async_transcribe_audio_file(
         beam_size,
         4000,
     )
-

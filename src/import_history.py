@@ -52,7 +52,7 @@ async def decode_message_text(message, audio_cfg: dict[str, object]) -> str:
             return f"{_media_label(message)}"
         text = await audio_decode.async_transcribe_audio_file(
             audio_path=downloaded_path,
-            model_name=str(audio_cfg.get("model") or "whisper-large-v3"),
+            model_name=str(audio_cfg.get("model") or "large-v3"),
             language=str(audio_cfg.get("language") or None),
             device=str(audio_cfg.get("device") or "auto"),
             compute_type=str(audio_cfg.get("compute_type") or "auto"),

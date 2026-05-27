@@ -4,7 +4,7 @@ talkbot:
   max_history: 24
   audio:
     enabled: true
-    model: "whisper-large-v3"
+    model: "large-v3"
     language: "ru"
     device: "auto"
     compute_type: "auto"
