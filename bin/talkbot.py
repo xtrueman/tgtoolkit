@@ -285,7 +285,13 @@ if not ARGS.import_history and not ARGS.summarize_history:
 
 async def main():
     if ARGS.import_history:
-        await client.start()
+        logger.info("Starting Telegram session for talkbot import-history")
+        try:
+            await client.start()
+            logger.info("Telegram session started for talkbot import-history")
+        except Exception:
+            logger.exception("Failed to start Telegram session for talkbot import-history")
+            raise
         logger.info("Starting talkbot import-history mode")
         text_sink = lambda: print(".", end="", flush=True)
         results = await import_history.run_import_history(
@@ -303,15 +309,32 @@ async def main():
             len(results),
             total,
         )
-        await client.disconnect()
+        try:
+            await client.disconnect()
+            logger.info("Telegram session disconnected after import-history")
+        except Exception:
+            logger.exception("Failed to disconnect Telegram session after import-history")
         return
     if ARGS.summarize_history:
         logger.info("Starting talkbot summarize-history mode")
         await summarize_history.run_summarize_history(ALLOWED_TELEGRAM_IDS)
         return
-    await client.start()
+    logger.info("Starting Telegram session for talkbot runtime")
+    try:
+        await client.start()
+        logger.info("Telegram session started for talkbot runtime")
+    except Exception:
+        logger.exception("Failed to start Telegram session for talkbot runtime")
+        raise
     logger.info("Personal talkbot online")
-    await client.run_until_disconnected()
+    try:
+        await client.run_until_disconnected()
+    finally:
+        try:
+            await client.disconnect()
+            logger.info("Telegram session disconnected on runtime exit")
+        except Exception:
+            logger.exception("Failed to disconnect Telegram session on runtime exit")
 
 
 asyncio.run(main())
