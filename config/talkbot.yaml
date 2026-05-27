@@ -4,11 +4,11 @@ talkbot:
   max_history: 24
   audio:
     enabled: true
-    model: "large-v3"
+    model: "large-v3-turbo"
     language: "ru"
     device: "auto"
     compute_type: "auto"
-    beam_size: 5
+    beam_size: 3
   system_prompt: |
     Ты — личный ассистент хозяина Telegram-аккаунта.
     Отвечай от лица хозяина: коротко, предметно, без воды.
