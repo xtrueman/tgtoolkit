@@ -46,6 +46,8 @@ def personal_message_add(
         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
         ON CONFLICT (chat_id, telegram_message_id) DO UPDATE
         SET message_text       = EXCLUDED.message_text,
+            telegram_id        = EXCLUDED.telegram_id,
+            role               = EXCLUDED.role,
             reply_to_message_id = EXCLUDED.reply_to_message_id,
             reply_to_id         = EXCLUDED.reply_to_id,
             has_media_group     = EXCLUDED.has_media_group,
@@ -218,3 +220,16 @@ def personal_messages_get_range(
         """,
         (chat_id, telegram_id, date_from, date_to, limit),
     )
+
+
+def personal_messages_delete_by_telegram_ids(telegram_ids: list[int]) -> int:
+    if not telegram_ids:
+        return 0
+    rows = pgconn.delete(
+        """
+        DELETE FROM personal_messages
+         WHERE telegram_id = ANY(%s)
+        """,
+        (telegram_ids,),
+    )
+    return rows
