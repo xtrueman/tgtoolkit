@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import tempfile
+from typing import Callable
 
 from loguru import logger
 
@@ -20,6 +21,28 @@ def _media_label(message) -> str:
     return "Медиа"
 
 
+def _media_payload(message) -> tuple[str, int | None, int | None]:
+    if getattr(message, "voice", None):
+        media = getattr(message, "voice")
+        media_type = "voice"
+    elif getattr(message, "video_note", None):
+        media = getattr(message, "video_note")
+        media_type = "video_note"
+    elif getattr(message, "audio", None):
+        media = getattr(message, "audio")
+        media_type = "audio"
+    else:
+        return _media_label(message), None, None
+
+    duration = getattr(media, "duration", None)
+    size = getattr(media, "size", None)
+    return media_type, (
+        int(duration) if isinstance(duration, int | float) else None
+    ), (
+        int(size) if isinstance(size, int) else None
+    )
+
+
 def _resolve_reply_entry_id(chat_id: int, reply_to_message_id: int | None) -> int | None:
     if not reply_to_message_id:
         return None
@@ -34,22 +57,53 @@ async def _download_media_to_file(message, ext: str) -> str | None:
     return str(downloaded)
 
 
-async def decode_message_text(message, audio_cfg: dict[str, object]) -> str:
+def _emit_media_info(
+    message,
+    audio_cfg: dict[str, object],
+    on_media_info: Callable[[str], None] | None = None,
+) -> None:
+    media_type, duration, size = _media_payload(message)
+    if on_media_info is None:
+        return
+    on_media_info(
+        "decode-start id={msg_id} type={media_type} duration={duration}s size={size}B".format(
+            msg_id=getattr(message, "id", "?"),
+            media_type=media_type,
+            duration=duration if duration is not None else "?",
+            size=size if size is not None else "?",
+        )
+    )
+
+
+async def decode_message_text(
+    message,
+    audio_cfg: dict[str, object],
+    on_media_info: Callable[[str], None] | None = None,
+    on_media_result: Callable[[str], None] | None = None,
+) -> tuple[str, int]:
     if not audio_cfg.get("enabled", True):
-        return _media_label(message)
+        return _media_label(message), 0
     if not (
         getattr(message, "voice", None)
         or getattr(message, "video_note", None)
         or getattr(message, "audio", None)
     ):
-        return ""
+        return "", 0
+
+    _emit_media_info(message, audio_cfg, on_media_info)
 
     ext = ".mp4" if getattr(message, "video_note", None) else ".ogg"
     downloaded_path: str | None = None
     try:
         downloaded_path = await _download_media_to_file(message, ext=ext)
         if not downloaded_path:
-            return f"{_media_label(message)}"
+            if on_media_result is not None:
+                on_media_result(
+                    "decode-result id={msg_id} chars=0".format(
+                        msg_id=getattr(message, "id", "?"),
+                    )
+                )
+            return f"{_media_label(message)}", 0
         text = await audio_decode.async_transcribe_audio_file(
             audio_path=downloaded_path,
             model_name=str(audio_cfg.get("model") or "large-v3"),
@@ -59,11 +113,30 @@ async def decode_message_text(message, audio_cfg: dict[str, object]) -> str:
             beam_size=int(audio_cfg.get("beam_size") or 5),
         )
         if not text:
-            return f"{_media_label(message)} (распознавание не удалось)"
-        return f"{_media_label(message)}: {text}"
+            if on_media_result is not None:
+                on_media_result(
+                    "decode-result id={msg_id} chars=0".format(
+                        msg_id=getattr(message, "id", "?"),
+                    )
+                )
+            return f"{_media_label(message)} (распознавание не удалось)", 0
+        if on_media_result is not None:
+            on_media_result(
+                "decode-result id={msg_id} chars={chars}".format(
+                    msg_id=getattr(message, "id", "?"),
+                    chars=len(text),
+                )
+            )
+        return f"{_media_label(message)}: {text}", len(text)
     except Exception as exc:
         logger.warning("Failed to transcribe media message {}: {}", message.id, exc)
-        return f"{_media_label(message)} (ошибка распознавания)"
+        if on_media_result is not None:
+            on_media_result(
+                "decode-result id={msg_id} chars=0".format(
+                    msg_id=getattr(message, "id", "?"),
+                )
+            )
+        return f"{_media_label(message)} (ошибка распознавания)", 0
     finally:
         if downloaded_path:
             try:
@@ -74,17 +147,27 @@ async def decode_message_text(message, audio_cfg: dict[str, object]) -> str:
                 pass
 
 
-async def message_text(message, audio_cfg: dict[str, object]) -> str:
+async def message_text(
+    message,
+    audio_cfg: dict[str, object],
+    on_media_info: Callable[[str], None] | None = None,
+    on_media_result: Callable[[str], None] | None = None,
+) -> tuple[str, int]:
     if message.message:
-        return str(message.message).strip()
+        return str(message.message).strip(), 0
 
-    decoded = await decode_message_text(message, audio_cfg)
+    decoded, decoded_chars = await decode_message_text(
+        message,
+        audio_cfg,
+        on_media_info=on_media_info,
+        on_media_result=on_media_result,
+    )
     if decoded:
-        return decoded
+        return decoded, decoded_chars
 
     if message.media:
-        return _media_label(message)
-    return ""
+        return _media_label(message), 0
+    return "", 0
 
 
 def _telegram_id_for_message(message, partner_telegram_id: int) -> int:
@@ -100,6 +183,9 @@ async def import_user_history(
     client,
     partner_telegram_id: int,
     audio_cfg: dict[str, object],
+    on_text_message: Callable[[], None] | None = None,
+    on_media_info: Callable[[str], None] | None = None,
+    on_media_result: Callable[[str], None] | None = None,
 ) -> int:
     entity = await client.get_entity(partner_telegram_id)
     total = 0
@@ -107,7 +193,15 @@ async def import_user_history(
         telegram_message_id = int(message.id)
         chat_id = int(message.chat_id)
         role = "bot" if bool(getattr(message, "out", False)) else "user"
-        text = (await message_text(message, audio_cfg)).strip()
+        if message.message and not message.media:
+            if on_text_message is not None:
+                on_text_message()
+        text, decoded_chars = await message_text(
+            message,
+            audio_cfg,
+            on_media_info=on_media_info,
+            on_media_result=on_media_result,
+        )
         if not text and not message.media:
             continue
 
@@ -134,8 +228,18 @@ async def run_import_history(
     client,
     telegram_ids: list[int],
     audio_cfg: dict[str, object],
+    on_text_message: Callable[[], None] | None = None,
+    on_media_info: Callable[[str], None] | None = None,
+    on_media_result: Callable[[str], None] | None = None,
 ) -> dict[int, int]:
     results: dict[int, int] = {}
     for telegram_id in telegram_ids:
-        results[telegram_id] = await import_user_history(client, telegram_id, audio_cfg)
+        results[telegram_id] = await import_user_history(
+            client,
+            telegram_id,
+            audio_cfg,
+            on_text_message=on_text_message,
+            on_media_info=on_media_info,
+            on_media_result=on_media_result,
+        )
     return results

@@ -51,6 +51,7 @@ SYSTEM_PROMPT = talkbot_cfg.get(
     "system_prompt",
     "Ты — личный ассистент хозяина Telegram-аккаунта. Отвечай коротко и предметно.",
 )
+TALKBOT_LLM_MODEL = str(talkbot_cfg.get("llm", {}).get("model") or "deepseek/deepseek-v3.2")
 
 audio_cfg = talkbot_cfg.get("audio", {})
 
@@ -202,7 +203,7 @@ async def _handle_new_message(event) -> None:
 
     query = (event.message.message or "").strip()
     if not query:
-        query = await import_history.message_text(event.message, audio_cfg)
+        query = (await import_history.message_text(event.message, audio_cfg))[0]
         if not query:
             return
 
@@ -237,7 +238,7 @@ async def _handle_new_message(event) -> None:
         messages=request_messages,
         parse_json=False,
         temperature=cfg.ai.openrouter.temperature,
-        model=cfg.ai.openrouter.model,
+        model=TALKBOT_LLM_MODEL,
     )
 
     bot_message_id = await _reply_event(event, answer)
@@ -273,7 +274,16 @@ async def main():
     if ARGS.import_history:
         await client.start()
         logger.info("Starting talkbot import-history mode")
-        results = await import_history.run_import_history(client, ALLOWED_TELEGRAM_IDS, audio_cfg)
+        text_sink = lambda: print(".", end="", flush=True)
+        results = await import_history.run_import_history(
+            client,
+            ALLOWED_TELEGRAM_IDS,
+            audio_cfg,
+            on_text_message=text_sink,
+            on_media_info=lambda line: print(line, flush=True),
+            on_media_result=lambda line: print(line, flush=True),
+        )
+        print()
         total = sum(results.values())
         logger.info(
             "Import history completed for {} users, total messages={}",
