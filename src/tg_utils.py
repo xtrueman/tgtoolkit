@@ -65,29 +65,29 @@ def extract_post_text_markdown(message) -> str | None:
 
 def extract_media_type(message) -> str | None:
     """Определяет тип медиавложения в сообщении."""
-    if message.photo:
+    if getattr(message, "photo", None):
         return "photo"
-    if message.video:
+    if getattr(message, "video", None):
         return "video"
-    if message.audio:
+    if getattr(message, "audio", None):
         return "audio"
-    if message.document:
+    if getattr(message, "document", None):
         return "document"
-    if message.voice:
+    if getattr(message, "voice", None):
         return "voice"
-    if message.video_note:
+    if getattr(message, "video_note", None):
         return "video_note"
-    if message.sticker:
+    if getattr(message, "sticker", None):
         return "sticker"
-    if message.poll:
+    if getattr(message, "poll", None):
         return "poll"
-    if message.giveaway:
+    if getattr(message, "giveaway", None):
         return "giveaway"
-    if message.giveaway_winners:
+    if getattr(message, "giveaway_winners", None):
         return "giveaway_winners"
-    if message.giveaway_completed:
+    if getattr(message, "giveaway_completed", None):
         return "giveaway_completed"
-    if message.story:
+    if getattr(message, "story", None):
         return "story"
     return None
 
