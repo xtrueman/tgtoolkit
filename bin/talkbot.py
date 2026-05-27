@@ -73,11 +73,7 @@ def _build_telethon_client():
     mtproto_port = int(proxy_cfg.get("mtproto_port") or proxy_cfg.get("port") or 0)
     mtproto_secret = str(proxy_cfg.get("mtproto_secret") or proxy_cfg.get("secret") or "").strip()
     proxy_enabled = bool(proxy_cfg.get("enabled"))
-    if not (
-        proxy_enabled
-        or bool(proxy_url)
-        or (bool(mtproto_host) and bool(mtproto_port) and bool(mtproto_secret))
-    ):
+    if not proxy_enabled:
         logger.info("No proxy settings in config, using direct Telegram connection")
         return TelegramClient(
             StringSession(telethon_cfg.session_string),
@@ -85,10 +81,7 @@ def _build_telethon_client():
             telethon_cfg.api_hash,
         )
 
-    if proxy_enabled:
-        logger.info("Proxy explicitly enabled in config")
-    else:
-        logger.info("Proxy settings detected in config, auto-enabling proxy for talkbot")
+    logger.info("Proxy explicitly enabled in config")
 
     proxy_type = str(proxy_cfg.get("type") or "").strip().lower()
     if proxy_type == "mtproto" or (not proxy_type and (mtproto_host and mtproto_port and mtproto_secret)):

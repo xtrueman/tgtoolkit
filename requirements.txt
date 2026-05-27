@@ -7,3 +7,4 @@ omegaconf
 sentence-transformers
 pgvector
 faster-whisper
+openai-whisper
