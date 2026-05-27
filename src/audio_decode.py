@@ -19,8 +19,23 @@ def _normalize_device(device: str) -> str:
     if requested == "auto":
         try:
             import torch
-            return "cuda" if torch.cuda.is_available() else "cpu"
+
+            if torch.cuda.is_available():
+                return "cuda"
+            logger.info("CUDA not available for audio decoding, using CPU")
+            return "cpu"
         except Exception:
+            logger.warning("torch not available for audio decoding; using CPU")
+            return "cpu"
+    if requested == "cuda":
+        try:
+            import torch
+            if torch.cuda.is_available():
+                return "cuda"
+            logger.warning("CUDA requested for audio decoding but not available, fallback to CPU")
+            return "cpu"
+        except Exception:
+            logger.warning("torch not available for audio decoding; fallback to CPU")
             return "cpu"
     if requested == "auto_cpu":
         return "cpu"
