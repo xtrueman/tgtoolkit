@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 from datetime import datetime
 from pathlib import Path
@@ -47,7 +46,7 @@ def _vector_context_cfg() -> tuple[int, float, int]:
     talkbot_cfg = cfg.get("talkbot", {})
     top_k = int(talkbot_cfg.get("vector_top_k") or 12)
     min_score = float(talkbot_cfg.get("vector_min_score") or 0.30)
-    neighbor_radius = int(talkbot_cfg.get("vector_context_radius") or 2)
+    neighbor_radius = int(talkbot_cfg.get("vector_context_radius") or 1)
     if top_k <= 0:
         top_k = 12
     if min_score < 0:
@@ -80,23 +79,111 @@ def _format_history(dialog_rows: list[dict[str, object]]) -> str:
     return "\n".join(lines)
 
 
-def _format_vector_context_rows(rows: list[dict[str, object]]) -> str:
-    if not rows:
-        return ""
-    lines: list[str] = []
+def _dedupe_context_rows(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+    by_id: dict[int, dict[str, object]] = {}
     for row in rows:
-        created_at = row.get("created_at")
-        created_txt = created_at.strftime("%Y-%m-%d %H:%M") if isinstance(created_at, datetime) else ""
-        role = str(row.get("role") or "").lower()
-        speaker = "owner" if role == "bot" else "partner"
-        text = str(row.get("message_text") or "").strip()
-        if not text:
-            continue
-        score = row.get("vector_score")
-        prefix = f"{score:.2f} | " if isinstance(score, (float, int)) else ""
-        telegram_id = str(row.get("telegram_id") or "")
-        lines.append(f"[{created_txt}] ({telegram_id}) {speaker}: {prefix}{text}")
-    return "\n".join(lines)
+        row_id = row.get("id")
+        if isinstance(row_id, int):
+            by_id[row_id] = row
+    return sorted(by_id.values(), key=lambda item: (item["created_at"], item["id"]))
+
+
+def _media_group_size(row: dict[str, object]) -> int:
+    extra_data = row.get("extra_data")
+    if not isinstance(extra_data, dict):
+        return 0
+    media_group = extra_data.get("media_group")
+    if not isinstance(media_group, list):
+        return 0
+    return len(media_group)
+
+
+def _media_context_label(media_type: str | None) -> str:
+    if media_type == "photo":
+        return "Картинка"
+    if media_type == "video":
+        return "Видео"
+    if media_type == "document":
+        return "Документ"
+    if media_type == "audio":
+        return "Аудиофайл"
+    if media_type == "voice":
+        return "Аудиособщение"
+    if media_type == "video_note":
+        return "Видеособщение"
+    if media_type == "sticker":
+        return "Стикер"
+    return "Медиа"
+
+
+def _plural_media_group_label(media_type: str) -> str:
+    if media_type == "photo":
+        return "картинок"
+    if media_type == "video":
+        return "видео"
+    if media_type == "document":
+        return "документов"
+    if media_type in ("audio", "voice", "video_note"):
+        return "сообщений"
+    return "элементов"
+
+
+def _strip_transcription_prefix(text: str) -> str:
+    if not text:
+        return ""
+    normalized = text.strip()
+    idx = normalized.find(":")
+    if idx < 0:
+        return ""
+    return normalized[idx + 1 :].strip()
+
+
+def _format_media_message_text(row: dict[str, object], fallback_text: str) -> str:
+    media_type = row.get("media_type")
+    if media_type is None and fallback_text == "Медиа":
+        return "[Медиа]"
+    if media_type is None:
+        return fallback_text
+
+    media_type_str = str(media_type)
+    is_audio_like = media_type_str in ("voice", "video_note", "audio")
+    has_group = bool(row.get("has_media_group"))
+    if has_group:
+        group_size = _media_group_size(row)
+        if group_size > 1:
+            media_unit = _plural_media_group_label(media_type_str)
+            return f"[Группа из {group_size}-х {media_unit}]"
+
+    label = f"[{_media_context_label(media_type_str)}]"
+    transcription = _strip_transcription_prefix(fallback_text)
+    if is_audio_like and transcription:
+        lowercase = transcription.lower()
+        if "распознавание не удалось" not in lowercase and "ошибка" not in lowercase:
+            return f"{label} : {transcription}"
+    return label
+
+
+def _format_vector_context_rows(blocks: list[list[dict[str, object]]]) -> str:
+    if not blocks:
+        return ""
+    block_texts: list[str] = []
+    for block_rows in blocks:
+        lines: list[str] = []
+        for row in block_rows:
+            created_at = row.get("created_at")
+            created_txt = created_at.strftime("%Y-%m-%d %H:%M") if isinstance(created_at, datetime) else ""
+            role = str(row.get("role") or "").lower()
+            speaker = "owner" if role == "bot" else "partner"
+            raw_text = str(row.get("message_text") or "").strip()
+            text = _format_media_message_text(row, raw_text)
+            if not text:
+                continue
+            telegram_id = str(row.get("telegram_id") or "")
+            lines.append(f"[{created_txt}] ({telegram_id}) {speaker}: {text}")
+        block = "\n".join(lines)
+        if block:
+            block_texts.append(block)
+    return "\n---\n".join(block_texts)
 
 
 def _query_type(query: str) -> str:
@@ -113,7 +200,7 @@ def _query_type(query: str) -> str:
     return "general"
 
 
-async def _build_vector_context(chat_id: int, query: str) -> list[dict[str, object]]:
+async def _build_vector_context(chat_id: int, query: str) -> list[list[dict[str, object]]]:
     top_k, min_score, radius = _vector_context_cfg()
     try:
         query_vec = await embeddings.async_embed_text(query)
@@ -147,17 +234,15 @@ async def _build_vector_context(chat_id: int, query: str) -> list[dict[str, obje
     if not by_entry_id:
         return []
 
-    related: dict[int, dict[str, object]] = {}
+    blocks: list[list[dict[str, object]]] = []
     for entry_id in relevant_ids:
+        block_rows: list[dict[str, object]] = []
         nearby_rows = db_personal_messages.personal_messages_get_nearby_rows(
             chat_id,
             entry_id,
             radius=radius,
         )
-        for row in nearby_rows:
-            rid = row.get("id")
-            if isinstance(rid, int):
-                related[int(rid)] = row
+        block_rows.extend(dict(row) for row in nearby_rows)
         hit_row = by_entry_id.get(entry_id)
         if not hit_row:
             continue
@@ -165,19 +250,15 @@ async def _build_vector_context(chat_id: int, query: str) -> list[dict[str, obje
         if isinstance(reply_to_id, int):
             parent = db_personal_messages.personal_message_get_by_id(reply_to_id)
             if parent and isinstance(parent.get("id"), int):
-                related[int(parent["id"])] = parent
-    children = db_personal_messages.personal_messages_get_children(chat_id, relevant_ids)
-    for child in children:
-        cid = child.get("id")
-        if isinstance(cid, int):
-            related[int(cid)] = child
-
-    for item in by_entry_id.values():
-        related[int(item["id"])] = item
-
-    result = list(related.values())
-    result.sort(key=lambda item: (item["created_at"], item["id"]))
-    return result
+                block_rows.append(dict(parent))
+        children = db_personal_messages.personal_messages_get_children(chat_id, [entry_id])
+        for child in children:
+            block_rows.append(dict(child))
+        block_rows.append(dict(hit_row))
+        block = _dedupe_context_rows(block_rows)
+        if block:
+            blocks.append(block)
+    return blocks
 
 
 async def _build_prompt(
@@ -189,7 +270,27 @@ async def _build_prompt(
     chat_id: int,
     query_from: str = "partner",
 ) -> list[dict[str, str]]:
-    prompt_path = Path(__file__).resolve().parent.parent.parent / "config" / template_name
+    root = Path(__file__).resolve().parent.parent.parent
+    path_obj = Path(template_name)
+    if path_obj.is_absolute():
+        prompt_path = path_obj
+    else:
+        if path_obj.parts and path_obj.parts[0] == "templates":
+            prompt_candidates = (
+                root / path_obj,
+                root / "templates" / path_obj.relative_to("templates"),
+                root / "config" / path_obj,
+                root / path_obj.name,
+            )
+        else:
+            prompt_candidates = (
+                root / path_obj,
+                root / "templates" / path_obj,
+                root / "config" / path_obj,
+            )
+        prompt_path = next((candidate for candidate in prompt_candidates if candidate.exists()), None)
+        if prompt_path is None:
+            prompt_path = prompt_candidates[0]
     context_payload = _build_context_payload(
         int(history_rows[0]["telegram_id"]) if history_rows else int(default_telegram_id)
     )
@@ -261,7 +362,11 @@ async def build_prompt(
 
 
 def format_prompt_for_print(messages: list[dict[str, str]]) -> str:
-    return json.dumps(messages, ensure_ascii=False, indent=2)
+    for message in reversed(messages):
+        if message.get("role") == "user":
+            content = str(message.get("content", ""))
+            return content.replace("\\n", "\n")
+    return ""
 
 
 async def generate_talkbot_answer(
