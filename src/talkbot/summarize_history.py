@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 
 from loguru import logger
+from jinja2 import Environment, FileSystemLoader, TemplateNotFound
 
 import db_personal_messages
 import llm
@@ -25,6 +26,43 @@ def _summary_cfg() -> tuple[Path, str, str, int]:
     if chunk_chars <= 0:
         chunk_chars = 100_000
     return output_dir.resolve(), summary_prefix, style_prefix, chunk_chars
+
+
+def _resolve_template_path(template_name: str) -> Path:
+    templates_root = Path(__file__).resolve().parent.parent.parent / "templates"
+    config_root = Path(__file__).resolve().parent.parent.parent / "config"
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    path_obj = Path(str(template_name or "").strip())
+    if path_obj.is_absolute():
+        return path_obj
+    if path_obj.parts and path_obj.parts[0] == "templates":
+        candidates = (
+            repo_root / path_obj,
+            templates_root / path_obj.relative_to("templates"),
+            config_root / path_obj,
+            repo_root / path_obj.name,
+        )
+    else:
+        candidates = (
+            templates_root / path_obj,
+            repo_root / path_obj,
+            config_root / path_obj,
+        )
+    return next((candidate for candidate in candidates if candidate.exists()), candidates[0])
+
+
+def _talkbot_summarize_templates() -> dict:
+    return dict(cfg.get("talkbot", {}).get("summarize_templates", {}))
+
+
+def _render_template(template_name: str, context: dict[str, object]) -> str:
+    template_path = _resolve_template_path(template_name)
+    env = Environment(loader=FileSystemLoader(str(template_path.parent)), trim_blocks=True, lstrip_blocks=True)
+    try:
+        template = env.get_template(template_path.name)
+    except TemplateNotFound as exc:
+        raise RuntimeError(f"Template not found: {template_path}") from exc
+    return str(template.render(**context)).strip()
 
 
 def _write_text(path: Path, text: str) -> None:
@@ -178,15 +216,18 @@ def _rows_text_chars(rows: list[dict]) -> int:
 
 
 async def _summarize_block(prompt_text: str, model: str) -> str:
+    summarize_templates = _talkbot_summarize_templates()
+    system_prompt = _render_template(
+        str(summarize_templates.get("block_system") or "templates/talkbot-summary-block-system.j2"),
+        {},
+    )
+    user_prompt = _render_template(
+        str(summarize_templates.get("block") or "templates/talkbot-summary-block.j2"),
+        {"dialog_text": prompt_text},
+    )
     messages = [
-        {
-            "role": "system",
-            "content": (
-                "Ты — аналитик диалогов. Сформируй понятную и ёмкую выдержку "
-                "на русском в формате Markdown, без воды."
-            ),
-        },
-        {"role": "user", "content": prompt_text},
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
     ]
     return await llm.llm_request(
         messages=messages,
@@ -200,41 +241,46 @@ async def _summarize_dialog(
     lines: list[str],
     model: str,
     max_chunk_chars: int,
+    telegram_id: int,
 ) -> str:
     if not lines:
         return "Диалог не содержит текстовых сообщений."
+    summarize_templates = _talkbot_summarize_templates()
     block_summaries = []
     for chunk in _chunk_blocks(lines, max_chunk_chars):
-        block_prompt = (
-            "Суммаризируй диалог по сути:\n"
-            f"{chunk}\n\n"
-            "Нужно: 1) кто с кем, 2) ключевые темы, 3) решения/результаты, "
-            "4) открытые вопросы, 5) важные факты."
+        block_prompt = _render_template(
+            str(summarize_templates.get("block_prompt") or "templates/talkbot-summary-block-prompt.j2"),
+            {"chunk": "\n".join(chunk), "telegram_id": telegram_id},
         )
         block_summaries.append(await _summarize_block(block_prompt, model=model))
     if len(block_summaries) == 1:
         return block_summaries[0]
-    final_prompt = (
-        "Объедини частичные саммари ниже в одно итоговое без потери ключевой информации:\n\n"
-        + "\n\n".join(f"{idx + 1}. {summary}" for idx, summary in enumerate(block_summaries))
+    final_prompt = _render_template(
+        str(summarize_templates.get("final") or "templates/talkbot-summary-final.j2"),
+        {
+            "partials": [
+                {
+                    "index": idx + 1,
+                    "text": text,
+                }
+                for idx, text in enumerate(block_summaries)
+            ],
+            "telegram_id": telegram_id,
+        },
     )
     return await _summarize_block(final_prompt, model=model)
 
 
 async def _analyze_style(style_lines: list[str], telegram_id: int, model: str) -> str:
+    summarize_templates = _talkbot_summarize_templates()
     if not style_lines:
         return "Недостаточно данных твоих сообщений для анализа стиля."
-    prompt = (
-        f"Проанализируй стиль ответов владельца диалога (telegram_id={telegram_id}). "
-        "Только по его сообщениям. Определи и выдай в Markdown:\n"
-        "- тональность, типичный тон (формальный/дружелюбный/жёсткий/нейтральный)\n"
-        "- типичные фразы и формулировки\n"
-        "- характер ответов (краткий/развёрнутый, с какими конструкциями)\n"
-        "- как обычно реагирует на уточнения и неоднозначность\n"
-        "- типовые реакции на повторяющиеся вопросы\n"
-        "- отношение к собеседнику и паттерны вежливости/давления\n"
-        "\nТексты владельца:\n"
-        + "\n".join(style_lines)
+    prompt = _render_template(
+        str(summarize_templates.get("style") or "templates/talkbot-style-analysis.j2"),
+        {
+            "telegram_id": telegram_id,
+            "owner_lines": "\n".join(style_lines),
+        },
     )
     return await _summarize_block(prompt, model=model)
 
@@ -316,7 +362,12 @@ async def run_summarize_history(
                 to_id,
                 len(chunk_lines),
             )
-            chunk_summary = await _summarize_dialog(chunk_lines, model=model, max_chunk_chars=chunk_chars)
+            chunk_summary = await _summarize_dialog(
+                chunk_lines,
+                model=model,
+                max_chunk_chars=chunk_chars,
+                telegram_id=telegram_id,
+            )
             chunk_summaries.append(chunk_summary)
             chunk_summary_path = output_dir / f"{summary_prefix}_{telegram_id}_{from_id}-{to_id}.md"
             _write_text(chunk_summary_path, chunk_summary)

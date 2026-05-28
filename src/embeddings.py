@@ -12,8 +12,27 @@ import httpx
 
 from config import cfg
 
-# Ленивый инстанс для local-провайдера; при api не создаётся совсем
+# Ленивый инстанс для local-провайдера; при api не создаётся совсем.
+# Может быть переопределён для текущего процесса (например, в talkbot).
 _local_model = None
+_provider_override: str | None = None
+
+
+def _provider() -> str:
+    if isinstance(_provider_override, str) and _provider_override:
+        return _provider_override
+    return str(cfg.ai.embeddings.provider or "api")
+
+
+def configure_provider(provider: str) -> None:
+    global _provider_override
+    normalized = str(provider or "").strip().lower()
+    if normalized == "":
+        _provider_override = None
+        return
+    if normalized not in {"api", "local"}:
+        raise ValueError(f"Unsupported embeddings provider: {provider!r}")
+    _provider_override = normalized
 
 
 def _get_local_model():
@@ -42,7 +61,7 @@ def _embed_via_local(texts: list[str]) -> list[list[float]]:
 
 def embed_texts(texts: list[str]) -> list[list[float]]:
     """Синхронная версия — для скриптов (chat_reindex.py и т.п.)."""
-    if cfg.ai.embeddings.provider == "local":
+    if _provider() == "local":
         return _embed_via_local(texts)
     return _embed_via_api(texts)
 
@@ -54,7 +73,7 @@ def embed_text(text: str) -> list[float]:
 
 async def async_embed_texts(texts: list[str]) -> list[list[float]]:
     """Асинхронная версия — для бота (не блокирует event loop)."""
-    if cfg.ai.embeddings.provider == "local":
+    if _provider() == "local":
         return await asyncio.to_thread(_embed_via_local, texts)
     max_len = cfg.ai.embeddings.max_text_length
     texts = [t[:max_len] for t in texts]
@@ -73,7 +92,7 @@ async def async_embed_text(text: str) -> list[float]:
 
 def warmup() -> None:
     """Прогрев: для local — загружает модель; для api — проверяет доступность сервера."""
-    if cfg.ai.embeddings.provider == "local":
+    if _provider() == "local":
         _get_local_model()
     else:
         url = cfg.ai.embeddings.api_url.rstrip("/") + "/health"

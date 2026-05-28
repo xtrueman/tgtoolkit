@@ -30,10 +30,8 @@ from telethon.tl.types import (
     MessageActionChatEditTitle,
     MessageActionChatJoinedByLink,
     MessageActionChatJoinedByRequest,
-    MessageMediaDocument,
     MessageMediaGiveaway,
     MessageMediaGiveawayResults,
-    MessageMediaPhoto,
     MessageMediaPoll,
     MessageMediaStory,
     PeerUser,
@@ -44,6 +42,7 @@ import db_chats
 import db_members
 import db_messages
 import logsetup
+import talkbot.message_parse
 from config import cfg
 
 parser = argparse.ArgumentParser(description="Import Telegram chat history into PostgreSQL")
@@ -71,21 +70,7 @@ def _tl_text(obj) -> str:
 
 
 def _tl_extract_media_type(msg) -> str | None:
-    if msg.photo or isinstance(msg.media, MessageMediaPhoto):
-        return "photo"
-    if isinstance(msg.media, MessageMediaDocument) and msg.file:
-        mime = msg.file.mime_type or ""
-        part = mime.split("/")[0]
-        return part if part in ("video", "audio", "image") else "document"
-    if isinstance(msg.media, MessageMediaPoll):
-        return "poll"
-    if isinstance(msg.media, MessageMediaGiveaway):
-        return "giveaway"
-    if isinstance(msg.media, MessageMediaGiveawayResults):
-        return "giveaway_winners"
-    if isinstance(msg.media, MessageMediaStory):
-        return "story"
-    return None
+    return talkbot.message_parse.detect_media_type(msg)
 
 
 def _tl_extract_text(msg) -> str | None:
@@ -95,10 +80,12 @@ def _tl_extract_text(msg) -> str | None:
 
     media_type = _tl_extract_media_type(msg)
 
-    if msg.photo or isinstance(msg.media, MessageMediaPhoto):
+    if getattr(msg, "photo", None):
         return "MEDIA: photo"
-    if isinstance(msg.media, MessageMediaDocument) and msg.file:
+    if media_type == "document" and getattr(msg, "file", None):
         return msg.file.name or f"MEDIA: {media_type or 'document'}"
+    if media_type and media_type not in ("poll", "giveaway", "giveaway_winners", "story"):
+        return f"MEDIA: {media_type}"
     if isinstance(msg.media, MessageMediaPoll):
         poll     = msg.media.poll
         question = _tl_text(poll.question)
@@ -272,11 +259,7 @@ def _save_group(chat_id: int, msgs: list) -> None:
             item_username,
         )
 
-    media_items = [
-        {'message_id': m.id, 'media_type': _tl_extract_media_type(m)}
-        for m in msgs_sorted
-    ]
-    extra_data = {'media_group': media_items}
+    extra_data = talkbot.message_parse.media_group_payload(msgs_sorted)
 
     text = next(
         (tl_markdown.unparse(m.message or "", m.entities or []) for m in msgs_sorted if m.message),

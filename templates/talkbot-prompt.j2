@@ -74,13 +74,16 @@ owner
 
 Текущий вопрос: {{ query }}
 
------ DIALOG HISTORY START -----
+---
+
+ИСТОРИЯ ДИАЛОГА:
 {% if has_history %}
+----- DIALOG HISTORY START -----
 {{ history }}
+----- DIALOG HISTORY END -----
 {% else %}
 История диалога в этом запросе не передана.
 {% endif %}
------ DIALOG HISTORY END -----
 
 ---
 

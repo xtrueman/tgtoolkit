@@ -24,6 +24,7 @@ import db_chats
 import db_members
 import db_messages
 import db_user_dialogs
+import talkbot.message_parse
 import query_engine
 import tg_utils
 from config import cfg
@@ -306,10 +307,7 @@ async def _process_media_group(group_key: str, chat_id: int) -> None:
     first = messages[0]
     user  = first.from_user
 
-    media_items = [
-        {'message_id': m.message_id, 'media_type': tg_utils.extract_media_type(m)}
-        for m in messages
-    ]
+    media_items = talkbot.message_parse.media_group_payload(messages)["media_group"]
     extra_data = {'media_group': media_items}
 
     msg_text = next(
@@ -331,7 +329,7 @@ async def _process_media_group(group_key: str, chat_id: int) -> None:
         reply_to_message_id = reply_to_id,
         has_media_group     = True,
         media_group_id      = first.media_group_id,
-        media_type          = tg_utils.extract_media_type(first),
+        media_type          = talkbot.message_parse.detect_media_type(first),
         extra_data          = extra_data,
     )
     logger.debug(
@@ -381,7 +379,7 @@ async def handle_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
         await _buffer_media_group(msg, chat_id)
     else:
         msg_text    = tg_utils.extract_post_text_markdown(msg)
-        media_type  = tg_utils.extract_media_type(msg)
+        media_type  = talkbot.message_parse.detect_media_type(msg)
         reply_to_id = msg.reply_to_message.message_id if msg.reply_to_message else None
 
         db_messages.message_upsert(

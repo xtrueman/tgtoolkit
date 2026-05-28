@@ -79,11 +79,18 @@ if isinstance(history_cfg, dict):
     history_cfg = 100
 HISTORY_LIMIT = max(1, int(history_cfg))
 TALKBOT_LLM_MODEL = str(talkbot_cfg.get("llm", {}).get("model") or "deepseek/deepseek-v3.2")
-PROMPT_TEMPLATE_NAME = str(talkbot_cfg.get("prompt_template", "talkbot-prompt.j2"))
+PROMPT_TEMPLATE_NAME = str(talkbot_cfg.get("prompt_template", "templates/talkbot-prompt.j2"))
+talkbot_embeddings_cfg = talkbot_cfg.get("embeddings", {})
+talkbot_embeddings_provider = str(talkbot_embeddings_cfg.get("provider") or "local").strip().lower()
+if not talkbot_embeddings_provider:
+    talkbot_embeddings_provider = "local"
 
 audio_cfg = talkbot_cfg.get("audio", {})
 
 logsetup.setup_logger("talkbot")
+embeddings.configure_provider(talkbot_embeddings_provider)
+embeddings.warmup()
+logger.info("Talkbot embeddings provider set to {}", talkbot_embeddings_provider)
 
 if not ALLOWED_TELEGRAM_IDS or any(tid <= 0 for tid in ALLOWED_TELEGRAM_IDS):
     raise RuntimeError("talkbot.telegram_ids must contain positive integer telegram IDs")

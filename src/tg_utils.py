@@ -1,10 +1,6 @@
-"""
-Вспомогательные функции для работы с Telegram-сообщениями (python-telegram-bot).
+"""Вспомогательные функции для работы с Telegram-сообщениями (python-telegram-bot)."""
 
-- extract_post_text_markdown: текст с markdown-форматированием или описание типа медиа
-- extract_media_type: тип медиавложения
-- is_service_message: проверка сервисного сообщения
-"""
+import talkbot.message_parse
 
 
 def extract_post_text_markdown(message) -> str | None:
@@ -64,32 +60,7 @@ def extract_post_text_markdown(message) -> str | None:
 
 
 def extract_media_type(message) -> str | None:
-    """Определяет тип медиавложения в сообщении."""
-    if getattr(message, "photo", None):
-        return "photo"
-    if getattr(message, "video", None):
-        return "video"
-    if getattr(message, "audio", None):
-        return "audio"
-    if getattr(message, "document", None):
-        return "document"
-    if getattr(message, "voice", None):
-        return "voice"
-    if getattr(message, "video_note", None):
-        return "video_note"
-    if getattr(message, "sticker", None):
-        return "sticker"
-    if getattr(message, "poll", None):
-        return "poll"
-    if getattr(message, "giveaway", None):
-        return "giveaway"
-    if getattr(message, "giveaway_winners", None):
-        return "giveaway_winners"
-    if getattr(message, "giveaway_completed", None):
-        return "giveaway_completed"
-    if getattr(message, "story", None):
-        return "story"
-    return None
+    return talkbot.message_parse.detect_media_type(message)
 
 
 def is_service_message(message) -> bool:

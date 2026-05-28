@@ -4,12 +4,20 @@ talkbot:
   max_history: 100
   vector_top_k: 12
   vector_min_score: 0.30
-  vector_context_radius: 2
+  vector_context_radius: 1
   summary_dir: "data"
   summary_prefix: "summary"
   style_prefix: "mystyle"
   chunk_chars: 100000
-  prompt_template: "talkbot-prompt.j2"
+  prompt_template: "templates/talkbot-prompt.j2"
+  summarize_templates:
+    block: "templates/talkbot-summary-block.j2"
+    block_system: "templates/talkbot-summary-block-system.j2"
+    block_prompt: "templates/talkbot-summary-block-prompt.j2"
+    final: "templates/talkbot-summary-final.j2"
+    style: "templates/talkbot-style-analysis.j2"
+  embeddings:
+    provider: "local"
   audio:
     enabled: true
     model: "large-v3-turbo"
