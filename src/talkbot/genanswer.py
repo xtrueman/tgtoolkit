@@ -98,29 +98,6 @@ def _format_vector_context_rows(rows: list[dict[str, object]]) -> str:
     return "\n".join(lines)
 
 
-def _history_role_to_llm(role: str) -> str:
-    return "assistant" if role == "bot" else "user"
-
-
-def _as_llm_history_messages(dialog_rows: list[dict[str, object]]) -> list[dict[str, str]]:
-    messages: list[dict[str, str]] = []
-    for row in dialog_rows:
-        created_at = row.get("created_at")
-        created_txt = created_at.strftime("%Y-%m-%d %H:%M") if isinstance(created_at, datetime) else ""
-        role = str(row.get("role") or "").lower()
-        text = str(row.get("message_text") or "").strip()
-        if not text:
-            continue
-        content = f"{created_txt}: {text}" if created_txt else text
-        messages.append(
-            {
-                "role": _history_role_to_llm(role),
-                "content": content,
-            },
-        )
-    return messages
-
-
 def _query_type(query: str) -> str:
     normalized = (query or "").strip().lower()
     if not normalized:
@@ -208,9 +185,6 @@ async def _build_prompt(
     )
     context_text = _format_history(history_rows)
     detected_query_type = _query_type(query)
-    history_messages = _as_llm_history_messages(history_rows)
-    if detected_query_type == "status_check":
-        history_messages = []
     vector_rows = await _build_vector_context(chat_id, query)
     vector_text = _format_vector_context_rows(vector_rows)
 
@@ -242,8 +216,8 @@ async def _build_prompt(
             query,
             context_payload.get("summary", ""),
             context_payload.get("style", ""),
-            "",
-            bool(history_messages),
+            context_text,
+            bool(context_text),
             query_from,
             detected_query_type,
             vector_text,
@@ -251,28 +225,8 @@ async def _build_prompt(
             len(vector_rows),
         ),
     ).strip()
-    history_intro = (
-        "История диалога передана отдельными сообщениями в формате ролей: "
-        "owner -> assistant, partner -> user."
-        if history_messages
-        else ""
-    )
-    vector_intro = (
-        "Найденный векторный контекст передаётся отдельными сообщениями `system`."
-        if vector_text
-        else ""
-    )
-
-    extra_messages = []
-    if history_intro:
-        extra_messages.append({"role": "system", "content": history_intro})
-    if vector_intro:
-        extra_messages.append({"role": "system", "content": vector_intro})
-
     return [
         {"role": "system", "content": system_prompt},
-        *extra_messages,
-        *history_messages,
         {"role": "user", "content": user_content},
     ]
 
