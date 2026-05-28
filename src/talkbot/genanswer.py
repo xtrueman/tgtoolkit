@@ -7,6 +7,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 
+from loguru import logger
 from jinja2 import Environment, FileSystemLoader
 
 import db_embeddings
@@ -114,12 +115,17 @@ def _query_type(query: str) -> str:
 
 async def _build_vector_context(chat_id: int, query: str) -> list[dict[str, object]]:
     top_k, min_score, radius = _vector_context_cfg()
-    query_vec = await embeddings.async_embed_text(query)
-    raw_hits = db_embeddings.personal_embeddings_search(
-        chat_id=chat_id,
-        query_embedding=query_vec,
-        limit=top_k,
-    )
+    try:
+        query_vec = await embeddings.async_embed_text(query)
+        raw_hits = db_embeddings.personal_embeddings_search(
+            chat_id=chat_id,
+            query_embedding=query_vec,
+            limit=top_k,
+        )
+    except Exception as exc:
+        logger.warning("Vector context skipped for chat_id={} due to embedding/search error: {}", chat_id, exc)
+        return []
+
     if not raw_hits:
         return []
 
@@ -143,7 +149,11 @@ async def _build_vector_context(chat_id: int, query: str) -> list[dict[str, obje
 
     related: dict[int, dict[str, object]] = {}
     for entry_id in relevant_ids:
-        nearby_rows = db_personal_messages.personal_messages_get_nearby_rows(chat_id, entry_id, radius=radius)
+        nearby_rows = db_personal_messages.personal_messages_get_nearby_rows(
+            chat_id,
+            entry_id,
+            radius=radius,
+        )
         for row in nearby_rows:
             rid = row.get("id")
             if isinstance(rid, int):
