@@ -51,7 +51,7 @@ CREATE TABLE IF NOT EXISTS message_embeddings (
     message_id BIGINT NOT NULL,          -- Идентификатор сообщения в чате
     embedding  vector(768),              -- Векторное представление сообщения (pgvector, 768)
     PRIMARY KEY (chat_id, message_id),
-    FOREIGN KEY (chat_id, message_id) REFERENCES messages(chat_id, message_id) ON DELETE CASCADE
+    -- Объединённое хранилище эмбеддингов для групповых и личных сообщений
 );
 
 CREATE INDEX IF NOT EXISTS idx_message_embeddings_hnsw
@@ -106,7 +106,9 @@ CREATE TABLE IF NOT EXISTS personal_messages (
     role                   TEXT NOT NULL CHECK (role IN ('user','bot')), -- Роль отправителя сообщения: user или bot
     message_text           TEXT NOT NULL,                 -- Текст сообщения пользователя или бота
     reply_to_message_id     BIGINT,                        -- Telegram message_id, на который был ответ
-    reply_to_id            BIGINT REFERENCES personal_messages(id) ON DELETE SET NULL, -- Ссылка на внутренний id предыдущего сообщения
+    reply_to_id            BIGINT
+                              REFERENCES personal_messages(id)
+                              ON DELETE SET NULL, -- Ссылка на внутренний id предыдущего сообщения
     has_media_group        BOOLEAN DEFAULT FALSE,         -- Признак, что запись представляет схлопнутую media group
     media_group_id         TEXT,                          -- Идентификатор media group (альбома) в Telegram
     media_type             TEXT,                          -- Тип медиаконтента сообщения (photo/video/document и т.д.)

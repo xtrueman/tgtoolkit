@@ -17,7 +17,7 @@ def _summary_cfg() -> tuple[Path, str, str, int]:
     talkbot_cfg = cfg.get("talkbot", {})
     output_dir = Path(str(talkbot_cfg.get("summary_dir") or "data"))
     if not output_dir.is_absolute():
-        output_dir = Path(__file__).resolve().parent.parent / output_dir
+        output_dir = Path(__file__).resolve().parent.parent.parent / output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
     summary_prefix = str(talkbot_cfg.get("summary_prefix") or "summary")
     style_prefix = str(talkbot_cfg.get("style_prefix") or "mystyle")
@@ -51,7 +51,7 @@ def _load_partial_paths(
     telegram_id: int,
 ) -> list[Path]:
     pattern = re.compile(
-        rf"^{re.escape(prefix)}_{re.escape(str(telegram_id))}_([0-9]+)-([0-9]+)\\.md$"
+        rf"^{re.escape(prefix)}_{re.escape(str(telegram_id))}_([0-9]+)-([0-9]+)\.md$"
     )
     partials: list[tuple[int, int, Path]] = []
     for path in output_dir.glob(f"{prefix}_{telegram_id}_*.md"):

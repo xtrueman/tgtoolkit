@@ -4,40 +4,42 @@ from __future__ import annotations
 
 import tempfile
 from datetime import datetime
-from typing import Callable
+from typing import Awaitable, Callable
 
 from loguru import logger
 
 import audio_decode
 import db_personal_messages
-import tg_utils
-
-
-def _media_label(message) -> str:
-    if getattr(message, "voice", None):
-        return "Аудиосообщение"
-    if getattr(message, "video_note", None):
-        return "Видеосообщение (кружок)"
-    if getattr(message, "audio", None):
-        return "Аудиофайл"
-    return "Медиа"
+import pgconn
+import talkbot.message_parse
 
 
 def _media_payload(message) -> tuple[str, int | None, int | None]:
-    if getattr(message, "voice", None):
-        media = getattr(message, "voice")
-        media_type = "voice"
-    elif getattr(message, "video_note", None):
-        media = getattr(message, "video_note")
-        media_type = "video_note"
-    elif getattr(message, "audio", None):
-        media = getattr(message, "audio")
-        media_type = "audio"
+    media_type = talkbot.message_parse.detect_media_type(message)
+    if media_type in ("voice", "video_note", "audio"):
+        media = (
+            getattr(message, "voice", None)
+            or getattr(message, "video_note", None)
+            or getattr(message, "audio", None)
+        )
+        file_obj = getattr(message, "file", None)
+        if media is None and file_obj is not None:
+            media = file_obj
     else:
-        return _media_label(message), None, None
+        return talkbot.message_parse.detect_media_label(message), None, None
 
     duration = getattr(media, "duration", None)
+    if duration is None and media is not None:
+        file_obj = getattr(message, "file", None)
+        for attribute in getattr(file_obj, "attributes", []):
+            attribute_duration = getattr(attribute, "duration", None)
+            if attribute_duration is not None:
+                duration = attribute_duration
+                break
     size = getattr(media, "size", None)
+    if size is None:
+        size = getattr(media, "document", None)
+        size = getattr(size, "size", None) if size is not None else None
     return media_type, (
         int(duration) if isinstance(duration, int | float) else None
     ), (
@@ -84,7 +86,7 @@ async def decode_message_text(
     on_media_result: Callable[[str], None] | None = None,
 ) -> tuple[str, int]:
     if not audio_cfg.get("enabled", True):
-        return _media_label(message), 0
+        return talkbot.message_parse.detect_media_label(message), 0
     if not (
         getattr(message, "voice", None)
         or getattr(message, "video_note", None)
@@ -105,7 +107,7 @@ async def decode_message_text(
                         msg_id=getattr(message, "id", "?"),
                     )
                 )
-            return f"{_media_label(message)}", 0
+            return f"{talkbot.message_parse.detect_media_label(message)}", 0
         text = await audio_decode.async_transcribe_audio_file(
             audio_path=downloaded_path,
             model_name=str(audio_cfg.get("model") or "large-v3"),
@@ -121,7 +123,7 @@ async def decode_message_text(
                         msg_id=getattr(message, "id", "?"),
                     )
                 )
-            return f"{_media_label(message)} (распознавание не удалось)", 0
+            return f"{talkbot.message_parse.detect_media_label(message)} (распознавание не удалось)", 0
         if on_media_result is not None:
             on_media_result(
                 "decode-result id={msg_id} chars={chars}".format(
@@ -129,7 +131,7 @@ async def decode_message_text(
                     chars=len(text),
                 )
             )
-        return f"{_media_label(message)}: {text}", len(text)
+        return f"{talkbot.message_parse.detect_media_label(message)}: {text}", len(text)
     except Exception as exc:
         logger.warning("Failed to transcribe media message {}: {}", message.id, exc)
         if on_media_result is not None:
@@ -138,7 +140,7 @@ async def decode_message_text(
                     msg_id=getattr(message, "id", "?"),
                 )
             )
-        return f"{_media_label(message)} (ошибка распознавания)", 0
+        return f"{talkbot.message_parse.detect_media_label(message)} (ошибка распознавания)", 0
     finally:
         if downloaded_path:
             try:
@@ -168,7 +170,7 @@ async def message_text(
         return decoded, decoded_chars
 
     if message.media:
-        return _media_label(message), 0
+        return talkbot.message_parse.detect_media_label(message), 0
     return "", 0
 
 
@@ -182,16 +184,7 @@ def _telegram_id_for_message(message, partner_telegram_id: int) -> int:
 
 
 def _media_group_payload(messages: list[object]) -> dict[str, object]:
-    return {
-        "media_group": [
-            {
-                "message_id": int(msg.id),
-                "media_type": tg_utils.extract_media_type(msg),
-            }
-            for msg in sorted(messages, key=lambda item: int(getattr(item, "id", 0)))
-            if getattr(msg, "id", None) is not None
-        ]
-    }
+    return talkbot.message_parse.media_group_payload(messages)
 
 
 async def _extract_group_text(
@@ -219,6 +212,7 @@ async def import_user_history(
     partner_telegram_id: int,
     audio_cfg: dict[str, object],
     on_text_message: Callable[[datetime | None], None] | None = None,
+    on_text_message_saved: Callable[[int, int, str], Awaitable[None]] | None = None,
     on_media_info: Callable[[str], None] | None = None,
     on_media_result: Callable[[str], None] | None = None,
 ) -> int:
@@ -254,14 +248,16 @@ async def import_user_history(
             chat_id=chat_id,
             telegram_message_id=telegram_message_id,
             role=role,
-            message_text=text or _media_label(message),
+            message_text=text or talkbot.message_parse.detect_media_label(message),
             reply_to_message_id=reply_to_message_id,
             reply_to_id=reply_to_id,
             has_media_group=False,
             media_group_id=None,
-            media_type=tg_utils.extract_media_type(message),
+            media_type=talkbot.message_parse.detect_media_type(message),
             extra_data=None,
         )
+        if inserted_id and on_text_message_saved is not None and text:
+            await on_text_message_saved(chat_id, telegram_message_id, text)
         return 1 if inserted_id else 0
 
     async def _flush_group() -> int:
@@ -277,7 +273,7 @@ async def import_user_history(
             on_media_result=on_media_result,
         )
         if not text:
-            text = _media_label(first)
+            text = talkbot.message_parse.detect_media_label(first)
 
         telegram_message_id = int(first.id)
         chat_id = int(first.chat_id)
@@ -295,11 +291,13 @@ async def import_user_history(
             reply_to_id=reply_to_id,
             has_media_group=True,
             media_group_id=str(first.grouped_id) if getattr(first, "grouped_id", None) else None,
-            media_type=tg_utils.extract_media_type(first),
+            media_type=talkbot.message_parse.detect_media_type(first),
             extra_data=_media_group_payload(messages_sorted),
         )
 
         pending_group.clear()
+        if inserted_id and text:
+            await on_text_message_saved(chat_id, telegram_message_id, text)
         return 1 if inserted_id else 0
 
     async for message in client.iter_messages(entity, limit=None, reverse=True):
@@ -332,9 +330,15 @@ async def run_import_history(
     telegram_ids: list[int],
     audio_cfg: dict[str, object],
     on_text_message: Callable[[datetime | None], None] | None = None,
+    on_text_message_saved: Callable[[int, int, str], Awaitable[None]] | None = None,
     on_media_info: Callable[[str], None] | None = None,
     on_media_result: Callable[[str], None] | None = None,
 ) -> dict[int, int]:
+    for telegram_id in telegram_ids:
+        deleted = pgconn.update("DELETE FROM message_embeddings WHERE chat_id = %s", (telegram_id,))
+        logger.info("Cleared {} old embeddings for personal chat_id={}", deleted, telegram_id)
+    deleted_rows = db_personal_messages.personal_messages_delete_by_telegram_ids(telegram_ids)
+    logger.info("Cleared {} personal_messages rows before import", deleted_rows)
     results: dict[int, int] = {}
     for telegram_id in telegram_ids:
         results[telegram_id] = await import_user_history(
@@ -342,6 +346,7 @@ async def run_import_history(
             telegram_id,
             audio_cfg,
             on_text_message=on_text_message,
+            on_text_message_saved=on_text_message_saved,
             on_media_info=on_media_info,
             on_media_result=on_media_result,
         )

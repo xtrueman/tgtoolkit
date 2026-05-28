@@ -3,25 +3,27 @@
 
 import argparse
 import asyncio
-from datetime import datetime
-from pathlib import Path
-import urllib.parse
-
-from jinja2 import Environment, FileSystemLoader
-from loguru import logger
 import sys
-sys.path.insert(0, "src")
+from datetime import datetime
+from urllib.parse import urlparse
 
+from loguru import logger
 from telethon import TelegramClient, events
 from telethon.network import connection
 from telethon.sessions import StringSession
 
-import import_history
-import db_personal_messages
-import llm
-import logsetup
-import summarize_history
+sys.path.insert(0, "src")
+
 from config import cfg
+import db_embeddings
+import db_personal_messages
+import embeddings
+import logsetup
+import pgconn
+import talkbot.genanswer
+import talkbot.import_history
+import talkbot.message_parse
+import talkbot.summarize_history
 
 parser = argparse.ArgumentParser(description="Personal talkbot for Telegram")
 parser.add_argument(
@@ -35,11 +37,29 @@ parser.add_argument(
     help="Сгенерировать итоговые md-отчеты по личным диалогам",
 )
 parser.add_argument(
+    "--testask",
+    type=str,
+    default="",
+    help="Тестовый вопрос от первого партнера из talkbot.telegram_ids",
+)
+parser.add_argument(
+    "--print-prompt",
+    action="store_true",
+    help="Показать полный prompt для режима --testask",
+)
+parser.add_argument(
     "--resummarize",
     action="store_true",
     help="Пересобрать итоговые summary/style из уже существующих chunk-файлов без сжатия",
 )
+parser.add_argument(
+    "--reindex",
+    action="store_true",
+    help="Сгенерировать эмбеддинги для всех personal_messages и сохранить в message_embeddings",
+)
 ARGS = parser.parse_args()
+if ARGS.resummarize and not ARGS.summarize_history:
+    ARGS.summarize_history = True
 
 talkbot_cfg = cfg.get("talkbot", {})
 raw_telegram_ids = talkbot_cfg.get("telegram_ids")
@@ -60,9 +80,6 @@ if isinstance(history_cfg, dict):
 HISTORY_LIMIT = max(1, int(history_cfg))
 TALKBOT_LLM_MODEL = str(talkbot_cfg.get("llm", {}).get("model") or "deepseek/deepseek-v3.2")
 PROMPT_TEMPLATE_NAME = str(talkbot_cfg.get("prompt_template", "talkbot-prompt.j2"))
-PROMPT_TEMPLATE_PATH = Path(__file__).resolve().parent.parent / "config" / PROMPT_TEMPLATE_NAME
-PROMPT_TEMPLATE_ENV: Environment | None = None
-PROMPT_TEMPLATE = None
 
 audio_cfg = talkbot_cfg.get("audio", {})
 
@@ -118,7 +135,7 @@ def _build_telethon_client():
             telethon_cfg.api_hash,
         )
 
-    parsed = urllib.parse.urlparse(proxy_url)
+    parsed = urlparse(proxy_url)
     if not parsed.scheme or not parsed.hostname:
         raise RuntimeError(f"Invalid proxy URL: {proxy_url!r}")
     if not parsed.port:
@@ -143,89 +160,11 @@ def _build_telethon_client():
     )
 
 
-def _format_history(dialog_rows: list[dict[str, object]]) -> str:
-    if not dialog_rows:
-        return ""
-    lines: list[str] = []
-    for row in dialog_rows:
-        created_at = row.get("created_at")
-        created_txt = created_at.strftime("%Y-%m-%d %H:%M") if isinstance(created_at, datetime) else ""
-        role = row.get("role") or "?"
-        text = str(row.get("message_text") or "").strip()
-        if not text:
-            continue
-        lines.append(f"[{created_txt}] {role}: {text}")
-    return "\n".join(lines)
-
-
-def _summary_context_cfg() -> tuple[Path, str, str]:
-    talkbot_cfg = cfg.get("talkbot", {})
-    summary_dir = Path(str(talkbot_cfg.get("summary_dir") or "data"))
-    if not summary_dir.is_absolute():
-        summary_dir = Path(__file__).resolve().parent.parent / summary_dir
-    summary_prefix = str(talkbot_cfg.get("summary_prefix") or "summary")
-    style_prefix = str(talkbot_cfg.get("style_prefix") or "mystyle")
-    return summary_dir.resolve(), summary_prefix, style_prefix
-
-
-def _read_context_file(path: Path) -> str:
-    if not path.exists():
-        return ""
-    return path.read_text(encoding="utf-8").strip()
-
-
-def _build_context_payload(telegram_id: int) -> dict[str, str]:
-    summary_dir, summary_prefix, style_prefix = _summary_context_cfg()
-    summary_path = summary_dir / f"{summary_prefix}_{telegram_id}.md"
-    style_path = summary_dir / f"{style_prefix}_{telegram_id}.md"
-    summary_text = _read_context_file(summary_path)
-    style_text = _read_context_file(style_path)
-    return {
-        "summary": summary_text,
-        "style": style_text,
-    }
-
-
-def _build_prompt(query: str, history_rows: list[dict[str, object]]) -> list[dict[str, str]]:
-    global PROMPT_TEMPLATE
-    global PROMPT_TEMPLATE_ENV
-    context_payload = _build_context_payload(int(history_rows[0]["telegram_id"]) if history_rows else ALLOWED_TELEGRAM_IDS[0])
-    context_text = _format_history(history_rows)
-    if PROMPT_TEMPLATE is None:
-        if not PROMPT_TEMPLATE_PATH.exists():
-            raise RuntimeError(f"Talkbot prompt template not found: {PROMPT_TEMPLATE_PATH}")
-        PROMPT_TEMPLATE_ENV = Environment(
-            loader=FileSystemLoader(str(PROMPT_TEMPLATE_PATH.parent)),
-            trim_blocks=True,
-            lstrip_blocks=True,
-        )
-        PROMPT_TEMPLATE = PROMPT_TEMPLATE_ENV.get_template(PROMPT_TEMPLATE_PATH.name)
-
-    template = PROMPT_TEMPLATE
-    module = template.make_module(
-        {
-            "query": query,
-            "summary": context_payload.get("summary", ""),
-            "style": context_payload.get("style", ""),
-            "history": context_text,
-            "has_history": bool(context_text),
-        }
-    )
-    system_prompt = str(module.system_prompt()).strip()
-    user_content = str(
-        module.user_prompt(
-            query,
-            context_payload.get("summary", ""),
-            context_payload.get("style", ""),
-            context_text,
-            bool(context_text),
-        ),
-    ).strip()
-
-    return [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": user_content},
-    ]
+def _get_client() -> TelegramClient:
+    global CLIENT
+    if CLIENT is None:
+        CLIENT = _build_telethon_client()
+    return CLIENT
 
 
 def _split_long_text(text: str, limit: int = 3800) -> list[str]:
@@ -274,7 +213,63 @@ def _progress_on_import_message(message_date: datetime | None) -> None:
         else:
             print(f"\n{current_date}", end="", flush=True)
         LAST_IMPORT_MESSAGE_DATE = current_date
-    print(".", end="", flush=True)
+        print(".", end="", flush=True)
+
+
+def _run_reindex_for_chat(chat_id: int, batch_size: int) -> tuple[int, int]:
+    total_processed = 0
+    total_existing = 0
+    rows = db_embeddings.personal_embeddings_missing_count(chat_id)
+    total_existing += db_embeddings.personal_embeddings_count(chat_id)
+    if rows == 0:
+        return 0, total_existing
+
+    while True:
+        missing_rows = db_embeddings.personal_embeddings_missing(chat_id, batch_size=batch_size)
+        if not missing_rows:
+            break
+        texts = [str(row["text"]) for row in missing_rows]
+        message_ids = [int(row["message_id"]) for row in missing_rows]
+        vectors = embeddings.embed_texts(texts)
+        if not vectors:
+            break
+        db_embeddings.personal_embeddings_upsert_batch(
+            chat_id,
+            list(zip(message_ids, vectors)),
+        )
+        total_processed += len(message_ids)
+    return total_processed, db_embeddings.personal_embeddings_count(chat_id)
+
+
+async def _index_single_personal_message(chat_id: int, telegram_message_id: int, message_text: str | None) -> None:
+    if not message_text:
+        return
+    text = message_text.strip()
+    if not text:
+        return
+    vector = await embeddings.async_embed_text(text)
+    db_embeddings.personal_embeddings_upsert_batch(chat_id, [(telegram_message_id, vector)])
+
+
+def _reindex_all_personal_messages() -> dict[int, dict[str, int]]:
+    batch_size = int(cfg.ai.embeddings.batch_size)
+    if batch_size <= 0:
+        batch_size = 100
+    result: dict[int, dict[str, int]] = {}
+    for chat_id in ALLOWED_TELEGRAM_IDS:
+        deleted = pgconn.update("DELETE FROM message_embeddings WHERE chat_id = %s", (chat_id,))
+        if deleted is None:
+            deleted = 0
+        logger.info("Reindex personal vectors: dropped old embeddings for chat_id={}, removed={}", chat_id, deleted)
+        processed, after = _run_reindex_for_chat(chat_id, batch_size)
+        result[chat_id] = {"processed": processed, "total": after}
+        logger.info(
+            "Reindex done for chat_id={}: processed={}, total_in_db={}",
+            chat_id,
+            processed,
+            after,
+        )
+    return result
 
 
 async def _handle_new_message(event) -> None:
@@ -295,6 +290,7 @@ async def _handle_new_message(event) -> None:
         or getattr(message, "video_note", None)
         or getattr(message, "audio", None)
     )
+    media_type = talkbot.message_parse.detect_media_type(message)
     has_text = bool(query)
     logger.info(
         "Talkbot incoming message: sender_id={}, message_id={}, has_text={}, is_voice_like={}",
@@ -304,7 +300,7 @@ async def _handle_new_message(event) -> None:
         is_voice_like,
     )
     if is_voice_like:
-        media_text, media_chars = await import_history.decode_message_text(
+        media_text, media_chars = await talkbot.import_history.decode_message_text(
             message,
             audio_cfg,
             on_media_info=None,
@@ -353,9 +349,11 @@ async def _handle_new_message(event) -> None:
             message_text=query,
             reply_to_message_id=reply_to_message_id,
             reply_to_id=reply_to_id,
+            media_type=media_type,
         )
     else:
         user_entry_id = None
+    await _index_single_personal_message(chat_id, user_telegram_message_id, query)
     logger.info(
         "Talkbot message stored: chat_id={}, telegram_message_id={}, db_id={}",
         chat_id,
@@ -363,14 +361,16 @@ async def _handle_new_message(event) -> None:
         int(user_entry_id or 0),
     )
 
-    request_messages = _build_prompt(query, history_rows)
-    logger.info("Generating answer with {} context rows", len(history_rows))
-    answer = await llm.llm_request(
-        messages=request_messages,
-        parse_json=False,
-        temperature=cfg.ai.openrouter.temperature,
+    answer = await talkbot.genanswer.generate_talkbot_answer(
+        query,
+        history_rows,
+        telegram_id=user_id,
+        chat_id=chat_id,
         model=TALKBOT_LLM_MODEL,
+        prompt_template=PROMPT_TEMPLATE_NAME,
+        query_from="partner",
     )
+    logger.info("Generating answer with {} context rows", len(history_rows))
     logger.info(
         "Talkbot LLM response generated: chat_id={}, response_len={}",
         chat_id,
@@ -387,7 +387,9 @@ async def _handle_new_message(event) -> None:
             message_text=answer,
             reply_to_id=user_entry_id,
             reply_to_message_id=user_telegram_message_id,
+            media_type="text",
         )
+        await _index_single_personal_message(chat_id, bot_message_id, answer)
         logger.info(
             "Talkbot answer sent: chat_id={}, bot_message_id={}",
             chat_id,
@@ -395,11 +397,12 @@ async def _handle_new_message(event) -> None:
         )
 
 
-client = _build_telethon_client()
 logger.info("Personal talkbot starting for telegram_ids={}", ALLOWED_TELEGRAM_IDS)
+CLIENT: TelegramClient | None = None
 
 
-if not ARGS.import_history and not ARGS.summarize_history:
+if not ARGS.testask and not ARGS.import_history and not ARGS.summarize_history and not ARGS.reindex:
+    client = _get_client()
 
     @client.on(events.NewMessage)
     async def _on_new_message(event):
@@ -412,8 +415,46 @@ if not ARGS.import_history and not ARGS.summarize_history:
 
 
 async def main():
+    if ARGS.print_prompt and not ARGS.testask:
+        raise RuntimeError("--print-prompt is supported only when --testask is specified")
+    if ARGS.testask:
+        telegram_id = ALLOWED_TELEGRAM_IDS[0]
+        chat_id = telegram_id
+        history_rows = db_personal_messages.personal_messages_get_recent(
+            telegram_id,
+            telegram_id,
+            limit=HISTORY_LIMIT,
+        )
+        if ARGS.print_prompt:
+            prompt_messages = await talkbot.genanswer.build_prompt(
+                ARGS.testask.strip(),
+                history_rows,
+                telegram_id,
+                PROMPT_TEMPLATE_NAME,
+                chat_id=chat_id,
+                query_from="partner",
+            )
+            print(talkbot.genanswer.format_prompt_for_print(prompt_messages))
+        answer = await talkbot.genanswer.generate_talkbot_answer(
+            ARGS.testask.strip(),
+            history_rows,
+            telegram_id=telegram_id,
+            chat_id=chat_id,
+            model=TALKBOT_LLM_MODEL,
+            prompt_template=PROMPT_TEMPLATE_NAME,
+            query_from="partner",
+        )
+        logger.info("Talkbot testask generated answer for telegram_id={}", telegram_id)
+        print(answer)
+        return
+    if ARGS.reindex:
+        logger.info("Starting talkbot reindex mode")
+        result = _reindex_all_personal_messages()
+        logger.info("Talkbot reindex completed: {}", result)
+        return
     if ARGS.import_history:
         logger.info("Starting Telegram session for talkbot import-history")
+        client = _get_client()
         global LAST_IMPORT_MESSAGE_DATE
         LAST_IMPORT_MESSAGE_DATE = None
         try:
@@ -423,11 +464,12 @@ async def main():
             logger.exception("Failed to start Telegram session for talkbot import-history")
             raise
         logger.info("Starting talkbot import-history mode")
-        results = await import_history.run_import_history(
+        results = await talkbot.import_history.run_import_history(
             client,
             ALLOWED_TELEGRAM_IDS,
             audio_cfg,
             on_text_message=_progress_on_import_message,
+            on_text_message_saved=_index_single_personal_message,
             on_media_info=lambda line: print(line, flush=True),
             on_media_result=lambda line: print(line, flush=True),
         )
@@ -446,13 +488,14 @@ async def main():
         return
     if ARGS.summarize_history:
         logger.info("Starting talkbot summarize-history mode")
-        await summarize_history.run_summarize_history(
+        await talkbot.summarize_history.run_summarize_history(
             ALLOWED_TELEGRAM_IDS,
             TALKBOT_LLM_MODEL,
             resummarize=ARGS.resummarize,
         )
         return
     logger.info("Starting Telegram session for talkbot runtime")
+    client = _get_client()
     try:
         await client.start()
         logger.info("Telegram session started for talkbot runtime")
