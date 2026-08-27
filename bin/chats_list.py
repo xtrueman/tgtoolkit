@@ -10,8 +10,8 @@
 
 import argparse
 import asyncio
-import time
 import sys
+import time
 
 sys.path.insert(0, "src")
 
@@ -19,8 +19,8 @@ from loguru import logger
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 from telethon.tl.types import Channel, Chat, User
-import logsetup
 
+import logsetup
 from config import cfg
 
 logsetup.setup_logger("chats_list")
@@ -76,6 +76,23 @@ def _build_telethon_client():
     )
 
 
+def _dialog_type_get(entity):
+    if isinstance(entity, User):
+        return "личный диалог"
+    if isinstance(entity, Channel):
+        return "супергруппа"
+    if isinstance(entity, Chat):
+        return "группа"
+    return "неизвестно"
+
+
+def _dialog_last_message_id_get(dialog):
+    last_message_id = getattr(getattr(dialog, "message", None), "id", None)
+    if last_message_id is not None:
+        return last_message_id
+    return getattr(getattr(dialog, "dialog", None), "top_message", None)
+
+
 async def main():
     logger.info("Starting chats_list execution")
     logger.debug("Private chats mode: {}", args.private_chats)
@@ -91,7 +108,7 @@ async def main():
     try:
         await asyncio.wait_for(client.start(), timeout=60)
         logger.info("Telegram client connected in {:.2f} s", time.time() - start_time)
-    except asyncio.TimeoutError as exc:
+    except asyncio.TimeoutError:
         logger.error("Timeout while starting client after {:.2f} s", time.time() - start_time)
         await client.disconnect()
         raise
@@ -102,7 +119,7 @@ async def main():
     dialogs = []
 
     async def _fetch_dialogs():
-        nonlocal total_dialogs, dialogs
+        nonlocal total_dialogs
         async for d in client.iter_dialogs():
             dialogs.append(d)
             total_dialogs += 1
@@ -112,12 +129,12 @@ async def main():
     fetch_timeout = 180
     try:
         await asyncio.wait_for(_fetch_dialogs(), timeout=fetch_timeout)
-    except asyncio.TimeoutError as exc:
+    except asyncio.TimeoutError:
         logger.error("Timeout while fetching dialogs after {:.2f} s", time.time() - dialogs_time)
         logger.error("Dialogs received before timeout: {}", total_dialogs)
         await client.disconnect()
         raise
-    except Exception as exc:
+    except Exception:
         logger.exception("Error while fetching dialogs after {:.2f} s", time.time() - dialogs_time)
         await client.disconnect()
         raise
@@ -152,11 +169,14 @@ async def main():
 
         tg_username = getattr(entity, "username", None)
         chat_id     = d.id
+        dialog_type = _dialog_type_get(entity)
+        has_topics  = isinstance(entity, Channel) and bool(getattr(entity, "forum", False))
+        last_msg_id = _dialog_last_message_id_get(d)
 
         if args.filter and args.filter.lower() not in title.lower():
             continue
 
-        results.append((chat_id, title, tg_username))
+        results.append((chat_id, dialog_type, has_topics, last_msg_id, title, tg_username))
 
     if not results:
         if args.private_chats:
@@ -165,11 +185,13 @@ async def main():
             print("Групп не найдено.")
     else:
         logger.info("Matched dialogs: {}", len(results))
-        print(f"{'chat_id':<22}  {'name':<40}  tg_username")
-        print("-" * 80)
-        for chat_id, title, tg_username in results:
+        print(f"{'chat_id':<22}  {'type':<15}  {'topics':<6}  {'last_msg_id':<12}  {'name':<40}  tg_username")
+        print("-" * 115)
+        for chat_id, dialog_type, has_topics, last_msg_id, title, tg_username in results:
             tg_un = f"@{tg_username}" if tg_username else "—"
-            print(f"{chat_id:<22}  {title:<40}  {tg_un}")
+            topics = "да" if has_topics else "нет"
+            last_id = last_msg_id if last_msg_id is not None else "—"
+            print(f"{chat_id:<22}  {dialog_type:<15}  {topics:<6}  {last_id:<12}  {title:<40}  {tg_un}")
 
 
 asyncio.run(main())
