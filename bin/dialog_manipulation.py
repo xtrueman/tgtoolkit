@@ -3,11 +3,12 @@
 
 import argparse
 import asyncio
+import logging
 import sys
 from pathlib import Path
 from urllib.parse import urlparse
 
-PROJECT_ROOT = Path(__file__).resolve().parent
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from loguru import logger
@@ -19,7 +20,7 @@ from telethon.sessions import StringSession
 import logsetup
 from config import cfg
 
-ACTIONS = ("del_srvc_msgs",)
+ACTIONS = ("del_srvc_msgs", "get_participants")
 CHANNEL_DIALOG_ID_OFFSET = 1_000_000_000_000
 DELETE_BATCH_SIZE = 100
 
@@ -31,9 +32,26 @@ parser.add_argument(
     action="store_true",
     help="Только найти подходящие сообщения, ничего не удаляя",
 )
+parser.add_argument(
+    "--only-usernames",
+    action="store_true",
+    help="Для get_participants: выводить только username или <tg_id>",
+)
+parser.add_argument(
+    "--quiet",
+    action="store_true",
+    help="Полностью отключить вывод логов",
+)
 args = parser.parse_args()
 
-logsetup.setup_logger("dialog_manipulation")
+if args.only_usernames and args.action != "get_participants":
+    parser.error("--only-usernames можно использовать только с action get_participants")
+
+if args.quiet:
+    logging.disable(logging.CRITICAL)
+    logger.remove()
+else:
+    logsetup.setup_logger("dialog_manipulation")
 
 
 def _build_telethon_client() -> TelegramClient:
@@ -151,6 +169,27 @@ async def _service_messages_delete(client: TelegramClient, entity) -> tuple[int,
     return len(message_ids), deleted
 
 
+def _tsv_value(value: object) -> str:
+    return " ".join(str(value or "").split())
+
+
+async def _participants_print(client: TelegramClient, entity, only_usernames: bool) -> int:
+    count = 0
+    async for participant in client.iter_participants(entity):
+        username = _tsv_value(getattr(participant, "username", None))
+        if only_usernames:
+            print(username or f"<{participant.id}>")
+            count += 1
+            continue
+
+        first_name = _tsv_value(getattr(participant, "first_name", None))
+        last_name = _tsv_value(getattr(participant, "last_name", None))
+        full_name = " ".join(part for part in (first_name, last_name) if part)
+        print(f"{participant.id}\t{username}\t{full_name}")
+        count += 1
+    return count
+
+
 async def _run() -> None:
     client = _build_telethon_client()
     await client.start()
@@ -161,6 +200,10 @@ async def _run() -> None:
 
         if args.action == "del_srvc_msgs":
             found, deleted = await _service_messages_delete(client, entity)
+        elif args.action == "get_participants":
+            participants_count = await _participants_print(client, entity, args.only_usernames)
+            logger.info("Participants printed: {}", participants_count)
+            return
         else:
             raise ValueError(f"Unsupported action: {args.action}")
 
