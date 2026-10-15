@@ -50,11 +50,6 @@ def setup_logger(service_name: str = "", script_name: str = "") -> None:
             record["name"] = script_name
         return True
 
-    def main_filter(record: Any) -> bool:
-        if not name_filter(record):
-            return False
-        return not record["extra"].get("llm_trace", False)
-
     loglevel = cfg.logging.loglevel.upper()
 
     logger.add(
@@ -64,7 +59,7 @@ def setup_logger(service_name: str = "", script_name: str = "") -> None:
             "<cyan>{name}</cyan>:<cyan>{function}</cyan>:<cyan>{line}</cyan> | <level>{message}</level>"
         ),
         level=loglevel,
-        filter=main_filter,
+        filter=name_filter,
     )
 
     project_root = Path(__file__).parent.parent
@@ -79,7 +74,7 @@ def setup_logger(service_name: str = "", script_name: str = "") -> None:
         retention=cfg.logging.retention,
         format="{time:YYYY-MM-DD HH:mm:ss} | {level: <8} | {name}:{function}:{line} | {message}",
         level="DEBUG",
-        filter=main_filter,
+        filter=name_filter,
     )
 
     logger.info(f"Logger initialized for service: {service_name}")

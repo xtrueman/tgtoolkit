@@ -14,3 +14,13 @@ proxy:
   mtproto_host: ""
   mtproto_port: 443
   mtproto_secret: ""
+
+toolkit:
+  timeout: 600
+  timezone: "Europe/Samara"
+  download_retries: 2
+  audio:
+    model: "large-v3"
+    language: ""
+    device: "auto"
+    compute_type: "auto"

@@ -1,253 +1,204 @@
-# tgsummarizer
-> «Пообщайся со своим чатом»
+# Telegram toolkit
 
-Telegram-бот для анализа истории групповых чатов: саммаризация, поиск, ответы на вопросы по архиву переписки.
+CLI для личного Telegram-аккаунта, дополняющий `telegram_mcp.py`: экспорт, вложения, аудио,
+участники, контакты и управление диалогами. Работа через async API Telethon без БД.
+Исходная ревизия сохранена тегом `pre-telegram-toolkit-2026-10-13`.
 
----
+## Установка
 
-## Задача
-
-Нужен инструмент, который позволяет «задать вопрос» любому Telegram-чату — рабочему, семейному, проектному.
-Примеры запросов:
-
-- «Какие возражения коллег были при переходе на ORM?»
-- «Дай краткую сводку за последние 6 месяцев»
-- «Какие PR были предложены на ревью за последние 10 дней?»
-- «Что решили по поводу бюджета в марте 2026?»
-
-Бот работает в двух режимах:
-- **в личке** — полный интерфейс, переключение между несколькими чатами, любой текст = запрос
-- **в группе** — только по @упоминанию бота
-
----
-
-## Требования к системе
-
-- Python 3.12+
-- PostgreSQL с расширением `pgvector` (векторный поиск + полнотекстовый через `tsvector`)
-- Telegram Bot API (python-telegram-bot v20+, async)
-- Telethon (импорт исторических сообщений через user account)
-- OpenRouter / Gemini 2.0 Flash как LLM
-- Embedding-модель: локально через sentence-transformers **или** API-сервер (по умолчанию)
-- Текст сообщений хранится в Markdown (жирный, курсив, ссылки, цитаты)
-- Медиагруппы (альбомы) схлопываются в одну запись БД
-
----
-
-## Архитектура
-
-```
-tgsummarizer/
-├── bin/
-│   ├── bot_run.py          # запуск бота
-│   ├── chat_add.py         # регистрация чата в БД; --update обновляет chat_members
-│   ├── chat_import.py      # импорт истории из Telegram в БД (Telethon, инкрементальный)
-│   ├── chat_reindex.py     # генерация эмбеддингов для сообщений (pgvector)
-│   └── chats_list.py       # список доступных Telegram-чатов аккаунта
-├── src/
-│   ├── bot_handlers.py     # все обработчики команд и сообщений
-│   ├── config.py           # OmegaConf, слоёные YAML-конфиги
-│   ├── db_chats.py         # работа с таблицами chats, user_active_chats
-│   ├── db_embeddings.py    # работа с таблицей message_embeddings (pgvector)
-│   ├── db_members.py       # работа с таблицей chat_members
-│   ├── db_messages.py      # работа с таблицей messages
-│   ├── embeddings.py       # генерация эмбеддингов (api / local провайдер)
-│   ├── llm.py              # async запросы к OpenRouter, логирование в logs/llm.log
-│   ├── logsetup.py         # loguru, файл + консоль
-│   ├── pgconn.py           # тонкая обёртка над psycopg2
-│   └── tg_utils.py         # extract_post_text_markdown, extract_media_type, ...
-├── config/
-│   ├── ai.yaml             # модель, температура, таймаут, embeddings-провайдер
-│   ├── app.yaml            # логирование
-│   ├── db.yaml             # заглушки для БД
-│   ├── telegram.yaml       # bot_token, bot_username, telethon, лимиты контекста
-│   └── local.yaml          # реальные секреты (не в git)
-├── sql/
-│   └── schema.sql          # DDL: chats, chat_members, messages, message_embeddings, user_active_chats
-├── logs/
-│   ├── bot.log
-│   └── llm.log             # все запросы/ответы LLM в читаемом формате
-└── Makefile
-```
-
----
-
-## Схема БД
-
-| Таблица               | Назначение                                                                                         |
-|-----------------------|----------------------------------------------------------------------------------------------------|
-| `chats`               | Зарегистрированные чаты. `username` — пользовательский алиас (не Telegram username)               |
-| `chat_members`        | Участники чата. `period TEXT` — персональный период по умолчанию для запросов                     |
-| `messages`            | Все сообщения. `text` в Markdown, `extra_data JSONB` для медиагрупп                               |
-| `message_embeddings`  | Векторные эмбеддинги сообщений (`vector(768)`). HNSW-индекс с `vector_cosine_ops`                 |
-| `user_active_chats`   | Активный чат пользователя в личке бота                                                             |
-
-Индексы: `(chat_id, date)`, GIN по `tsvector(text)`, частичный по `media_group_id`, HNSW по `embedding`.
-
----
-
-## Команды бота
-
-### Личка
-
-| Команда | Описание |
-|---------|----------|
-| `/start`, `/help` | Приветствие и инструкция |
-| `/chatlist` | Список зарегистрированных чатов |
-| `/changechat <username>` | Выбрать активный чат по алиасу |
-| `/period [text]` | Показать или задать период по умолчанию |
-| *любой текст* | Запрос к истории активного чата |
-
-### В группе
-
-Реагирует только на @упоминание. Поддерживает `/period`, `/help`, `/chatlist` и произвольные запросы.
-
-### Примеры периодов
-
-```
-/period 6 месяцев          → последние 6 месяцев
-/period март 2026          → марта 2026 года
-/period 2026               → 2026 год
-/period вчера              → вчера
-/period последние 10 дней  → последние 10 дней
-/period всё время          → с 2000-01-01 по сегодня
-```
-
----
-
-## Быстрый старт
-
-### 1. Настройка
-
-Создай `config/local.yaml`:
-```yaml
-db:
-  host: "localhost"
-  port: 5432
-  database: "mydb"
-  user: "myuser"
-  password: "mypassword"
-  autocommit: true
-
-ai:
-  openrouter:
-    api_key: "sk-or-v1-..."
-  embeddings:
-    provider: "api"              # "api" или "local"
-    api_url: "http://neuroserver:8001"  # только для provider=api
-
-telegram:
-  bot_token: "12345:ABC..."
-  telethon:
-    api_id: "12345678"
-    api_hash: "abc123..."
-    session_string: "1ApW..."
-```
-
-### 2. Инициализация БД
+Python 3.12+:
 
 ```bash
-# Включить расширение pgvector (от суперпользователя postgres)
-psql -U postgres -d mydb -c "CREATE EXTENSION IF NOT EXISTS vector;"
-
-make db-init
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
 ```
 
-### 3. Регистрация чата
+В `config/local.yaml` укажите `tgaccreds.api_id`, `api_hash` и авторизованную `session_string`.
+Секреты не попадают в Git. Настройки загружаются через `src/config.py` из публичных YAML и затем `local.yaml`.
+Прокси HTTP/SOCKS/MTProto и логирование настраиваются в `config/app.yaml`.
+Для первичной авторизации используйте отдельный `bin/tgaccreds.py`; остальные команды не запрашивают телефон или код.
 
-Сначала узнай Telegram `chat_id` (через `make chats-list`), затем:
+Для расшифровки необязательно установить `faster-whisper`; на Apple MPS — `openai-whisper` и FFmpeg.
+Модели загружаются лениво при первой расшифровке.
+
+## Получение credentials аккаунта
 
 ```bash
-make add-chat CHAT_ID=-100123456789 USERNAME=myfamily
-make add-chat CHAT_ID=-100123456789 USERNAME=myfamily TITLE="Моя семья"
-
-# Обновить список участников (chat_members) для уже зарегистрированного чата:
-make add-chat USERNAME=myfamily --update
+python3 bin/tgaccreds.py +79991234567
+python3 bin/tgaccreds.py +79991234567 12345
+python3 bin/tgaccreds.py +79991234567 12345 0123456789abcdef0123456789abcdef
+python3 bin/tgaccreds.py +79991234567 --output data/accounts/other-account.yaml
 ```
 
-### 4. Импорт истории
+Утилита автономна: не импортирует config.py и общий клиент тулкита, не читает настройки,
+прокси или существующую сессию. Папка config/ для её работы не нужна. Опции --new-app нет.
+
+Позиционные аргументы идут в порядке `phone api_id api_hash`; каждый из них необязателен.
+Непереданные значения запрашиваются интерактивно. `api_id` должен быть положительным целым числом,
+`api_hash` — строкой из 32 шестнадцатеричных символов. Их получают в
+[API development tools](https://my.telegram.org/apps). Код входа и при необходимости пароль 2FA вводятся интерактивно.
+Скрипт не создаёт API-приложения или новые Telegram-аккаунты: он получает сессию существующего аккаунта.
+Номер телефона — необязательный позиционный аргумент; без него запрашивается интерактивно.
+Код, пароль и запрашиваемый интерактивно api_hash вводятся скрыто. Запускайте в интерактивном терминале.
+
+Результат — отдельный YAML с секцией `tgaccreds` и полями `api_id`, `api_hash`, `session_string`.
+По умолчанию файл сохраняется в `data/accounts/tgaccreds-USER_ID.yaml` внутри репозитория,
+с числовым суффиксом, если имя уже занято. Права файла — `0600`; stdout содержит только путь.
+`--output` задаёт другой файл, `--overwrite` разрешает его полную замену без чтения/слияния содержимого.
+`--timeout` ограничивает отдельный запрос Telegram, а не время ручного ввода.
+Полученные credentials утилита не применяет к конфигам тулкита автоматически.
+
+## Общий интерфейс
+
+Пять рабочих точек входа: `chats.py`, `dialog.py`, `message.py`, `send_msgs.py`, `contacts.py`;
+`tgaccreds.py` — отдельная утилита авторизации.
+Скрипт выбирает сущность, подкоманда — действие. `user.py` не используется.
+
+- `--chat-id` — знаковый ID диалога, как в MCP; `--channel-id` — положительный ID канала/супергруппы;
+  `--user-id` — положительный ID пользователя. Эти параметры и `--username` взаимоисключающие.
+- `--username` принимает username, Telegram-ссылку или `me` для «Избранного».
+  Для неизвестных аккаунту сущностей можно передать `--access-hash` вместе с `--user-id`/`--channel-id`.
+  Неоднозначные числовые ID не преобразуются в другой тип автоматически.
+- `--message-id` используется только вместе с целевым диалогом.
+- `--format json|text` выбирает вывод; по умолчанию JSON. `--output` записывает результат в файл.
+  Логи идут в stderr. Параметры указываются после подкоманды.
+- `--quiet`, `--verbose`, `--timeout` — общие параметры; timeout ограничивает всю операцию в секундах.
+- `--dry-run` у изменяющих действий показывает цели без записи в Telegram.
+- Отбор истории: `--since`, `--until` — ISO 8601 с часовым поясом, период `[since, until)`;
+  `--after-id`, `--before-id` — исключающие границы; `--limit`, `--topic` — ограничение и тема форума.
+- Код выхода: `0` — успех, `1` — ошибка/частичное выполнение, `2` — неверные аргументы, `130` — прерывание.
+  При FloodWait выполнение останавливается и возвращает требуемую паузу; отправки не повторяются автоматически.
+
+Все команды ниже реализованы. Старые точки входа заменены новым интерфейсом.
+
+## chats.py — список диалогов
+
+- `list`: список, поиск по названию/username, отбор типа, архива и непрочитанных. Экспорт списка через `--output`.
+  `--type all|user|group|channel`, `--search`, `--archived true|false`, `--unread`, `--exclude-muted`, `--limit`.
+- `clean-empty`: удаляет только личные диалоги, вся история которых состоит из уведомлений о регистрации контакта.
+  Проверяет всю историю, а не последние 20 сообщений. Поддерживает фильтры списка и `--dry-run`.
+- `create`: создаёт группу или канал, может взять название и описание из исходного чата.
+  `--type supergroup|channel`, `--title`, `--about`, `--from-chat-id`.
 
 ```bash
-make import-history USERNAME=myfamily
-make import-history USERNAME=myfamily LIMIT=5000
-# Повторный запуск безопасен — докачает только новые сообщения
+bin/chats.py list --search работа --type channel --output chats.json
+bin/chats.py list --unread --exclude-muted
+bin/chats.py clean-empty --dry-run
+bin/chats.py create --type supergroup --from-chat-id=-1001234567890 --title "Новая группа" --dry-run
 ```
 
-### 5. Индексация эмбеддингов
+## dialog.py — конкретный диалог
+
+- `export`: полная история в Markdown или JSONL, с авторами, датами, ответами, альбомами и метаданными медиа.
+  `--output` обязателен; `--export-format markdown|jsonl`, параметры отбора истории.
+- `unread`: непрочитанные входящие сообщения по границе прочтения, а не по числу последних сообщений.
+  `--include-muted` включает замьюченный диалог и темы.
+- `participants`: участники/подписчики с ID, username и доступной датой вступления.
+  `--only-usernames` выводит username или `<user_id>`; `--limit` ограничивает число участников.
+- `invite`: добавление пользователей по `--user-ids`, `--usernames` или JSON `--users-file`.
+  Ошибки приватности возвращаются по каждому пользователю; доступность определяется правами аккаунта.
+- `clean-service`: поиск и удаление служебных сообщений, с отбором истории и `--dry-run`.
+- `mark-read`: пометка до `--through-message-id`; без него — до последнего сообщения.
+- `transfer`: перенос выбранной истории в другой чат. `--to-chat-id` обязателен;
+  `--mode forward|copy`, `--original-date`, `--delay`. Альбомы сохраняются целиком, включая элементы за границами отбора, если выбран хотя бы один элемент.
+  Создаёт новые сообщения; исходные авторы и даты при copy не сохраняются как Telegram-метаданные.
+- `download`: скачивание выбранных вложений. `--type` — список через запятую:
+  `all,photo,video,document,voice,audio,video-note,sticker,gif`; `--output` — каталог.
+  Имена включают chat_id/message_id. Манифест `manifest.json` связывает файлы с сообщениями;
+  повторный запуск пропускает уже сохранённые оригиналы, `--overwrite` скачивает заново.
+- `settings`: архив и уведомления; `--archived true|false`, `--muted true|false`.
 
 ```bash
-make reindex USERNAME=myfamily
-make reindex USERNAME=myfamily BATCH_SIZE=256
-# --reindex-all пересоздаёт все эмбеддинги с нуля
+bin/dialog.py export --chat-id=-1001234567890 --output dialog.md
+bin/dialog.py export --chat-id=-1001234567890 --export-format jsonl --output dialog.jsonl
+bin/dialog.py unread --chat-id=-1001234567890
+bin/dialog.py participants --channel-id 1234567890 --output subscribers.json
+bin/dialog.py invite --chat-id=-1001234567890 --user-ids 123456789 987654321 --dry-run
+bin/dialog.py invite --chat-id=-1001234567890 --users-file missing.json --dry-run
+bin/dialog.py clean-service --chat-id=-1001234567890 --dry-run
+bin/dialog.py mark-read --chat-id=-1001234567890 --through-message-id 250 --dry-run
+bin/dialog.py transfer --chat-id=-1001234567890 --to-chat-id=-1009876543210 --mode forward --dry-run
+bin/dialog.py download --chat-id=-1001234567890 --type voice,audio --output downloads/
+bin/dialog.py settings --chat-id=-1001234567890 --archived true --muted true --dry-run
 ```
 
-### 6. Запуск бота
+## message.py — сообщение и его вложения
+
+- `dump`: полный JSON Telegram-объекта, включая formatting entities и медиа.
+- `download`: оригинальное вложение; `--album` скачивает все элементы того же альбома.
+- `transcribe`: скачивает аудио во временный каталог и расшифровывает полный текст без обрезки.
+  Поддерживает также локальный `--file` вместо chat_id/message_id.
+  `--model`, `--language`, `--device`, `--compute-type` переопределяют конфиг аудио.
+- `react`: установка реакции через `--emoji` или `--custom-emoji-id`; `--remove` убирает реакцию аккаунта.
+- `pin`: закрепление, `--unpin` открепляет; уведомления выключены, `--notify` включает их.
 
 ```bash
-make bot
+bin/message.py dump --chat-id=-1001234567890 --message-id 250 --output message.json
+bin/message.py download --chat-id=-1001234567890 --message-id 250 --album --output downloads/
+bin/message.py transcribe --chat-id=-1001234567890 --message-id 250 --output voice.txt
+bin/message.py transcribe --file voice.ogg --language ru --output voice.txt
+bin/message.py react --chat-id=-1001234567890 --message-id 250 --emoji 👍 --dry-run
+bin/message.py pin --chat-id=-1001234567890 --message-id 250 --dry-run
 ```
 
----
+## send_msgs.py — отправка
 
-## Retrieval-логика
+Сохраняется старый вызов `"Текст" @user1 @user2`. Новый интерфейс поддерживает один диалог по общим
+аргументам ID или несколько адресатов через `--user-ids`/`--usernames`.
 
-При получении запроса бот выполняет многошаговый pipeline:
-
-1. **Query Planner** — LLM-вызов (`temperature=0`, `parse_json=True`) классифицирует запрос:
-   - `intent`: `list` / `factoid` / `summary` / `timeline`
-   - `period`: явный период из запроса или `null`
-   - `search_queries`: список оптимизированных поисковых строк
-   - `notes`: подсказки для итоговой генерации
-
-2. **Период** — из планировщика, или из inline-override, или из `/period` пользователя.
-   - `"all_time"` → с 2000-01-01 по текущий момент.
-
-3. **Гибридный retrieval** по каждому `search_query`:
-   - FTS через `plainto_tsquery('simple', ...)` → ранжирование по `ts_rank`
-   - Векторный поиск через `<=>` (cosine distance), порог `vector_min_score = 0.40`
-   - Результаты объединяются по `message_id`, дедуплицируются
-
-4. **Thread expansion** — для найденных сообщений подгружаются:
-   - родители (сообщения, на которые они отвечают)
-   - дети (прямые ответы на найденные сообщения)
-
-5. Контекст обрезается до `max_chars_context` (80 000 символов), целыми строками.
-
-6. **Синтез** — LLM получает system prompt + `notes` от планировщика + контекст в формате `[YYYY-MM-DD HH:MM] username: text`. Ответ форматируется в Telegram HTML (`<b>`, `<i>`, `<blockquote>`), разбивается на части по 4096 символов.
-
----
-
-## Embedding-провайдеры
-
-| Провайдер | Описание |
-|-----------|----------|
-| `api` (по умолчанию) | HTTP POST к embedding-серверу (совместим с OpenAI `/v1/embeddings`). `sentence_transformers` **не загружается** в память. |
-| `local` | Локальная модель через `sentence-transformers`. Загружается лениво при первом обращении. |
-
-Настраивается через `cfg.ai.embeddings.provider`. Модель по умолчанию — `cointegrated/LaBSE-en-ru` (768 измерений).
-
----
-
-## Зависимости
-
-```
-python-telegram-bot
-telethon
-psycopg2-binary
-httpx
-loguru
-omegaconf
-sentence-transformers
-pgvector
-```
-
----
-
-## Разработка
+- `--text` или `--text-file` — взаимоисключающие источники текста; `--reply-to` — ID сообщения для ответа.
+- `--files` — локальные вложения; `--album` объединяет 2–10 фото/видео; `--as-file` отправляет документами.
+- `--voice`, `--video-note` — голосовое сообщение или кружок; один соответствующий файл.
+- `--caption` — подпись вложений; `--parse-mode plain|html|markdown` — форматирование, по умолчанию plain.
+- `--entities-file` — JSON-массив formatting entities, включая custom emoji; offsets/lengths в UTF-16.
+- `--delay` — пауза между отправками; отчёт содержит отправленные ID и ошибки по адресатам.
 
 ```bash
-make lint      # flake8
-make test      # pytest tests/
-make test-fast # только не-db тесты
-make clean     # удалить __pycache__
+bin/send_msgs.py "Текст" @user1 @user2 --delay 3
+bin/send_msgs.py --chat-id=-1001234567890 --text "Ответ" --reply-to 250 --dry-run
+bin/send_msgs.py --user-ids 123456789 987654321 --text-file text.txt --dry-run
+bin/send_msgs.py --chat-id=-1001234567890 --files photo1.jpg photo2.jpg --album --caption "Фото" --dry-run
+bin/send_msgs.py --user-id 123456789 --files voice.ogg --voice --dry-run
+bin/send_msgs.py --username me --text-file post.txt --entities-file entities.json --dry-run
 ```
+
+Формат custom emoji: `[{"_": "MessageEntityCustomEmoji", "offset": 0, "length": 2, "document_id": 123456789}]`.
+JSON-файлы проверяются до подключения к Telegram. Реальная отправка зависит от формата медиа и прав аккаунта.
+
+## contacts.py — контакты и сравнение
+
+- `list`: контакты аккаунта; `--with-dialog` выбирает контакты с существующим диалогом,
+  а не пользователей со статусом online.
+- `compare`: локальное сравнение JSON-файлов по ID. `--contacts`, `--participants`,
+  `--mode missing|common`. Принимает массивы числовых ID, объектов с `user_id`/`telegram_id`/`id`
+  и JSON-результаты команд toolkit. Подключения к Telegram не требует.
+- `add`: добавление по ID/username, `--first-name` обязателен; `--last-name`, `--phone` необязательны.
+- `delete`: удаление контакта по ID/username.
+
+```bash
+bin/contacts.py list --with-dialog --output contacts.json
+bin/contacts.py compare --contacts contacts.json --participants subscribers.json --mode missing --output missing.json
+bin/contacts.py add --user-id 123456789 --first-name Иван --dry-run
+bin/contacts.py delete --user-id 123456789 --dry-run
+```
+
+## MCP и границы toolkit
+
+`telegram_mcp.py` сохраняет свои инструменты: аккаунт, диалоги, история, поиск, получение,
+отправка, редактирование, пересылка и удаление сообщений. CLI не дублирует базовые операции
+history/search/get/edit/forward/delete. Чтение и экспорт сами по себе не помечают историю прочитанной.
+
+Перенос из `trueman_channel_subscribers` выполняется в общие процедурные модули `src/`.
+Старые скрипты этого репозитория заменяются новыми точками входа; второй репозиторий не изменяется.
+Копирование аватара не входит в создание по образцу: фото аккаунта не меняется.
+
+## Проверки
+
+```bash
+pip install pytest flake8
+make test
+make lint
+```
+
+Проверки используют подставной Telegram-клиент и не выполняют отправки или изменения реального аккаунта.

@@ -1,11 +1,5 @@
-python-telegram-bot
 telethon
-psycopg2-binary
-httpx
 loguru
 omegaconf
-sentence-transformers
-pgvector
-faster-whisper
-openai-whisper
 mcp
+python-socks[asyncio]

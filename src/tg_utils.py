@@ -1,93 +1,114 @@
-"""Вспомогательные функции для работы с Telegram-сообщениями (python-telegram-bot)."""
+"""Утилиты разбора Telegram-сообщений и медиагрупп."""
 
-import talkbot.message_parse
+from __future__ import annotations
+
+from typing import Any
 
 
-def extract_post_text_markdown(message) -> str | None:
-    """
-    Извлекает текст сообщения с сохранением markdown-форматирования.
-    Для медиа без текста возвращает описание типа контента.
-    Для пустых сообщений без значимого содержания — None.
-    """
-    # Текст или подпись с форматированием
-    text = message.text_markdown_v2 or message.caption_markdown_v2
-    if text:
-        return text
+def _media_kind(obj: object) -> str | None:
+    return getattr(obj, "__class__", type(obj)).__name__ if obj is not None else None
 
-    # Fallback: описание типа медиа / спецконтента
-    if message.photo:
-        return "MEDIA: photo"
-    if message.video:
-        return "MEDIA: video"
-    if message.audio:
-        return "MEDIA: audio"
-    if message.document:
-        return message.document.file_name or "MEDIA: document"
-    if message.voice:
-        return "MEDIA: voice"
-    if message.video_note:
-        return "MEDIA: video_note"
-    if message.sticker:
-        return "MEDIA: sticker"
-    if message.poll:
-        poll = message.poll
-        options = ', '.join(opt.text for opt in poll.options)
-        return f"POLL: {poll.question}\nOptions: {options}"
-    if message.giveaway:
-        g = message.giveaway
-        date_str = g.winners_selection_date.strftime('%Y-%m-%d')
-        prize = g.prize_description or (
-            f"{g.premium_subscription_month_count} months Telegram Premium"
-            if g.premium_subscription_month_count else "unknown prize"
-        )
-        channels = ', '.join(c.title or c.username or str(c.id) for c in g.chats)
-        return (
-            f"GIVEAWAY: {g.winner_count} winners, prize: {prize}, "
-            f"date: {date_str}, channels: {channels}"
-        )
-    if message.giveaway_winners:
-        return f"GIVEAWAY WINNERS: {message.giveaway_winners.winner_count} winners"
-    if message.giveaway_completed:
-        gc = message.giveaway_completed
-        unclaimed = f", unclaimed: {gc.unclaimed_prize_count}" if gc.unclaimed_prize_count else ""
-        return f"GIVEAWAY COMPLETED: {gc.winner_count} winners{unclaimed}"
-    if message.story:
-        chat = message.story.chat
-        chat_ref = f"@{chat.username}" if chat.username else (chat.title or str(chat.id))
-        return f"STORY: from {chat_ref}"
 
+def detect_media_type(message: Any) -> str | None:
+    if getattr(message, "photo", None) or _media_kind(getattr(message, "media", None)) == "MessageMediaPhoto":
+        return "photo"
+
+    for attribute, kind in (("voice", "voice"), ("video_note", "video_note"), ("sticker", "sticker"),
+                            ("gif", "gif"), ("audio", "audio"), ("video", "video")):
+        if getattr(message, attribute, None):
+            return kind
+
+    media = getattr(message, "media", None)
+    file_obj = getattr(message, "file", None)
+    if file_obj is None and media is not None:
+        file_obj = getattr(media, "file", None)
+    if _media_kind(media) == "MessageMediaDocument" and file_obj:
+        document = getattr(media, "document", None)
+        attributes = getattr(document, "attributes", None) or getattr(file_obj, "attributes", []) or []
+        for attribute in attributes:
+            attr_name = _media_kind(attribute)
+            if attr_name == "DocumentAttributeVoice":
+                return "voice"
+            if attr_name == "DocumentAttributeAudio":
+                return "voice" if bool(getattr(attribute, "voice", False)) else "audio"
+            if attr_name == "DocumentAttributeVideo":
+                return "video_note" if bool(getattr(attribute, "round_message", False)) else "video"
+
+        mime = getattr(file_obj, "mime_type", None) or ""
+        part = (mime.split("/", 1)[0] or "").lower()
+        if part in ("image", "video", "audio"):
+            return "photo" if part == "image" else part
+        return "document"
+
+    if getattr(message, "video", None):
+        return "video"
+    if getattr(message, "document", None):
+        return "document"
+    if getattr(message, "audio", None):
+        return "audio"
+    if getattr(message, "voice", None):
+        return "voice"
+    if getattr(message, "video_note", None):
+        return "video_note"
+    if getattr(message, "sticker", None):
+        return "sticker"
+    if getattr(message, "poll", None):
+        return "poll"
+    if getattr(message, "story", None):
+        return "story"
+    if getattr(message, "giveaway", None):
+        return "giveaway"
+    if getattr(message, "giveaway_winners", None):
+        return "giveaway_winners"
+    if getattr(message, "giveaway_completed", None):
+        return "giveaway_completed"
     return None
 
 
-def extract_media_type(message) -> str | None:
-    return talkbot.message_parse.detect_media_type(message)
+def media_group_payload(messages: list[object]) -> dict[str, list[dict[str, int | str | None]]]:
+    def _message_id(item: object) -> int:
+        mid = getattr(item, "id", None)
+        if mid is None:
+            mid = getattr(item, "message_id", None)
+        return int(mid or 0)
+
+    return {
+        "media_group": [
+            {
+                "message_id": _message_id(item),
+                "media_type": detect_media_type(item),
+            }
+            for item in sorted(messages, key=_message_id)
+            if _message_id(item) > 0
+        ]
+    }
 
 
-def is_service_message(message) -> bool:
-    """Проверяет, является ли сообщение сервисным (не пользовательский контент)."""
-    return bool(
-        message.new_chat_members
-        or message.left_chat_member
-        or message.new_chat_title
-        or message.new_chat_photo
-        or message.delete_chat_photo
-        or message.group_chat_created
-        or message.supergroup_chat_created
-        or message.channel_chat_created
-        or message.migrate_to_chat_id
-        or message.migrate_from_chat_id
-        or message.pinned_message
-        or message.invoice
-        or message.successful_payment
-        or message.connected_website
-        or message.passport_data
-        or message.proximity_alert_triggered
-        or message.forum_topic_created
-        or message.forum_topic_edited
-        or message.forum_topic_closed
-        or message.forum_topic_reopened
-        or message.video_chat_scheduled
-        or message.video_chat_started
-        or message.video_chat_ended
-        or message.video_chat_participants_invited
-    )
+def media_group_first_text(messages: list[object], fallback: str | None) -> str | None:
+    def _message_id(item: object) -> int:
+        mid = getattr(item, "id", None)
+        if mid is None:
+            mid = getattr(item, "message_id", None)
+        return int(mid or 0)
+
+    for message in sorted(messages, key=_message_id):
+        text = getattr(message, "message", None)
+        if text:
+            return str(text).strip()
+        caption = getattr(message, "caption", None)
+        if caption:
+            return str(caption).strip()
+    return fallback
+
+
+def detect_media_label(message: Any) -> str:
+    media_type = detect_media_type(message)
+    if media_type == "voice":
+        return "Аудиосообщение"
+    if media_type == "video_note":
+        return "Видеосообщение (кружок)"
+    if media_type == "audio":
+        return "Аудиофайл"
+    if media_type is None:
+        return "Медиа"
+    return f"Медиа ({media_type})"

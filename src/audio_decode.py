@@ -1,4 +1,4 @@
-"""Модуль расшифровки аудио сообщений для talkbot."""
+"""Расшифровка локальных аудиофайлов, в том числе голосовых сообщений Telegram."""
 
 from __future__ import annotations
 
@@ -75,7 +75,7 @@ def _get_openai_whisper_model(model_name: str, device: str):
     model = whisper.load_model(normalized_model, device=device)
     _OPENAI_WHISPER_MODEL_CACHE[cache_key] = model
     logger.info(
-        "Loaded OpenAI Whisper model for talkbot history import: model={}, device={}",
+        "Loaded OpenAI Whisper model for audio transcription: model={}, device={}",
         normalized_model,
         device,
     )
@@ -163,7 +163,7 @@ def _get_model(model_name: str, device: str, compute_type: str):
             raise
     _MODEL_CACHE[model_key] = model
     logger.info(
-        "Loaded Whisper model for talkbot history import: model={}, device={}, compute_type={}",
+        "Loaded Whisper model for audio transcription: model={}, device={}, compute_type={}",
         model_name,
         actual_device,
         actual_compute_type,
@@ -178,7 +178,7 @@ def transcribe_audio_file(
     device: str = "auto",
     compute_type: str = "auto",
     beam_size: int = 5,
-    max_segment_chars: int = 4000,
+    max_segment_chars: int = 0,
 ) -> str:
     model_name = _normalize_model_name(model_name)
     audio_file = Path(audio_path)
@@ -240,5 +240,5 @@ async def async_transcribe_audio_file(
         device,
         compute_type,
         beam_size,
-        4000,
+        0,
     )

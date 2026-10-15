@@ -1,7 +1,0 @@
-db:
-  host: "localhost"
-  port: 5432
-  database: "AIAskChatDB"
-  user: "AIAskChatBot"
-  password: "!!!"
-  autocommit: true

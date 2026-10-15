@@ -7,13 +7,12 @@ from pathlib import Path
 from loguru import logger
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.types import ToolAnnotations
-from telethon import TelegramClient, utils
-from telethon.sessions import StringSession
+from telethon import utils
 from telethon.tl.types import Channel, User
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
-import config
+import tg_client  # noqa: E402
 
 logger.remove()
 logger.add(sys.stderr, level="WARNING")
@@ -21,21 +20,12 @@ logger.add(sys.stderr, level="WARNING")
 
 @asynccontextmanager
 async def lifespan(server):
-    settings = config.cfg.telegram.telethon
-    client = TelegramClient(
-        StringSession(settings.session_string),
-        int(settings.api_id),
-        settings.api_hash,
-        receive_updates=False,
-        connection_retries=1,
-        request_retries=1,
-        flood_sleep_threshold=0,
-    )
+    client = tg_client.build_client()
     try:
         async with asyncio.timeout(35):
             await client.connect()
             if not await client.is_user_authorized():
-                raise RuntimeError("Telegram session is not authorized; renew it in tgsummarizer")
+                raise RuntimeError("Telegram session is not authorized; renew config/local.yaml session_string")
         yield {"client": client}
     finally:
         await client.disconnect()
@@ -80,21 +70,7 @@ def validate_text(text):
 
 
 async def resolve_chat(client, chat):
-    value = chat.strip()
-    if not value:
-        raise ValueError("chat must be a dialog ID, @username, Telegram URL, or 'me'")
-    if value.casefold() in {"me", "self"}:
-        return await client.get_me(input_peer=True)
-    if not value.lstrip("-").isdigit():
-        return await client.get_input_entity(value)
-    chat_id = int(value)
-    try:
-        return await client.get_input_entity(chat_id)
-    except ValueError:
-        async for dialog in client.iter_dialogs():
-            if dialog.id == chat_id:
-                return dialog.input_entity
-    raise ValueError("Dialog ID not found; use list_dialogs to obtain its exact ID")
+    return await tg_client.resolve(client, chat)
 
 
 def serialize_message(message):

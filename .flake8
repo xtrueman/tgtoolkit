@@ -1,4 +1,4 @@
 [flake8]
-exclude = .git,__pycache__,venv,.venv,env,tmp
+exclude = .git,__pycache__,venv,env,tmp
 max-line-length = 130
-ignore = E201,E202,E203,E221,E261,E251,E241,E266,W293,W503,E402
+ignore = E201,E202,E203,E221,E261,E251,E241,E266,W293
