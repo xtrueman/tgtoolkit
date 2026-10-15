@@ -3,3 +3,4 @@ loguru
 omegaconf
 mcp
 python-socks[asyncio]
+qrcode

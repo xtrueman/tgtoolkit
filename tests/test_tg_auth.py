@@ -4,6 +4,7 @@ import asyncio
 import shutil
 import subprocess
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -21,7 +22,7 @@ CREDS = dict(APP, session_string='test-session')
 def login_client():
     client = AsyncMock()
     client.session.save = lambda: 'test-session'
-    client.send_code_request.return_value = SimpleNamespace(phone_code_hash='code-hash')
+    client.send_code_request.return_value = types.auth.SentCode(types.auth.SentCodeTypeApp(5), 'code-hash')
     client.sign_in.return_value = types.User(42)
     client.is_user_authorized.return_value = True
     return client
@@ -29,7 +30,203 @@ def login_client():
 
 def prompt_answers(monkeypatch, codes):
     values = iter(codes)
+    original_input = input
+    monkeypatch.setattr('builtins.input', lambda prompt: next(values) if prompt == 'Код входа: ' else original_input(prompt))
     monkeypatch.setattr(tg_auth.getpass, 'getpass', lambda prompt: next(values))
+
+
+@pytest.mark.parametrize('delivery, expected', [
+    (types.auth.SentCodeTypeApp(5), 'служебный чат Telegram'),
+    (types.auth.SentCodeTypeSms(5), 'SMS на указанный номер'),
+])
+def test_request_is_confirmed_with_delivery_before_visible_code_prompt(monkeypatch, delivery, expected):
+    client = login_client()
+    messages = []
+    monkeypatch.setattr(tg_auth.logger, 'info', lambda text, *args: messages.append(text.format(*args)))
+
+    async def send_code(phone):
+        assert len(messages) == 1 and 'Отправляем' in messages[0]
+        return types.auth.SentCode(delivery, 'private-code-hash')
+
+    def read_code(prompt):
+        assert prompt == 'Код входа: '
+        assert 'подтвердил' in messages[1] and expected in messages[1]
+        assert 'не предложил запасной' in messages[2]
+        return '12345'
+
+    client.send_code_request.side_effect = send_code
+    monkeypatch.setattr('builtins.input', read_code)
+    monkeypatch.setattr(tg_auth.getpass, 'getpass', lambda prompt: pytest.fail('Code must use visible input'))
+    assert asyncio.run(tg_auth.sign_in(client, '+12345678901', 1)).id == 42
+    assert 'private-code-hash' not in ''.join(messages)
+
+
+def test_failed_code_request_is_not_logged_as_confirmed(monkeypatch):
+    client = login_client()
+    client.send_code_request.side_effect = errors.FloodWaitError(request=None, capture=10)
+    messages = []
+    monkeypatch.setattr(tg_auth.logger, 'info', lambda text, *args: messages.append(text.format(*args)))
+    monkeypatch.setattr('builtins.input', lambda prompt: pytest.fail('Code request failed'))
+    with pytest.raises(errors.FloodWaitError):
+        asyncio.run(tg_auth.sign_in(client, '+12345678901', 1))
+    assert len(messages) == 1 and 'Отправляем' in messages[0]
+
+
+def test_resend_uses_latest_hash_and_preserves_login_attempts(monkeypatch):
+    client = login_client()
+    client.send_code_request.return_value.next_type = types.auth.CodeTypeSms()
+    client.return_value = types.auth.SentCode(types.auth.SentCodeTypeSms(5), 'new-code-hash')
+    client.sign_in.side_effect = [errors.PhoneCodeInvalidError(request=None), types.User(42)]
+    prompt_answers(monkeypatch, ['resend', '11111', '22222'])
+    assert asyncio.run(tg_auth.sign_in(client, '+12345678901', 1)).id == 42
+    client.send_code_request.assert_awaited_once()
+    request = client.await_args.args[0]
+    assert isinstance(request, tg_auth.functions.auth.ResendCodeRequest)
+    assert request.phone_number == '+12345678901' and request.phone_code_hash == 'code-hash'
+    assert client.sign_in.await_args.kwargs['phone_code_hash'] == 'new-code-hash'
+    assert client.sign_in.await_count == 2
+
+
+@pytest.mark.parametrize('next_type, delay', [(None, 0), (types.auth.CodeTypeSms(), 60)])
+def test_resend_waits_for_server_permission_without_spending_attempt(monkeypatch, next_type, delay):
+    client = login_client()
+    client.send_code_request.return_value.next_type = next_type
+    client.send_code_request.return_value.timeout = delay
+    prompt_answers(monkeypatch, ['resend', '12345'])
+    assert asyncio.run(tg_auth.sign_in(client, '+12345678901', 1)).id == 42
+    client.assert_not_awaited()
+    client.sign_in.assert_awaited_once()
+
+
+def test_resend_failure_does_not_attempt_login(monkeypatch):
+    client = login_client()
+    client.send_code_request.return_value.next_type = types.auth.CodeTypeSms()
+    client.side_effect = errors.FloodWaitError(request=None, capture=30)
+    prompt_answers(monkeypatch, ['resend'])
+    with pytest.raises(errors.FloodWaitError):
+        asyncio.run(tg_auth.sign_in(client, '+12345678901', 1))
+    client.sign_in.assert_not_awaited()
+
+
+def qr_login():
+    return SimpleNamespace(url='tg://login?token=private-test-token',
+                           expires=datetime.now(timezone.utc) + timedelta(seconds=30),
+                           wait=AsyncMock(return_value=types.User(42, phone='12345678901')), recreate=AsyncMock())
+
+
+def test_qr_login_listens_before_display_and_saves_without_requesting_code(monkeypatch, tmp_path):
+    client = login_client()
+    qr = qr_login()
+    client.qr_login.return_value = qr
+    order = []
+
+    async def wait(**kwargs):
+        order.append('listening')
+        return types.User(42, phone='12345678901')
+
+    def display(url):
+        assert order == ['listening']
+        assert url == qr.url
+
+    def build(credentials, **options):
+        assert options == dict(receive_updates=True)
+        return client
+
+    qr.wait.side_effect = wait
+    monkeypatch.setattr(tg_auth, 'build_client', build)
+    monkeypatch.setattr(tg_auth, 'display_qr', display)
+    monkeypatch.setattr('builtins.input', lambda prompt: pytest.fail('QR login must not request a code'))
+    output = tmp_path / 'qr-account.yaml'
+    args = tg_auth.make_parser().parse_args(['+12345678901', '--qr', '--output', str(output)])
+    assert asyncio.run(tg_auth.authorize(args, APP)) == output
+    client.send_code_request.assert_not_awaited()
+    client.sign_in.assert_not_awaited()
+    client.disconnect.assert_awaited_once()
+    assert omegaconf.OmegaConf.to_container(omegaconf.OmegaConf.load(output)) == dict(tgaccreds=CREDS)
+
+
+def test_qr_login_refreshes_expired_token(monkeypatch):
+    client = login_client()
+    qr = qr_login()
+    qr.wait.side_effect = [asyncio.TimeoutError(), types.User(42)]
+    client.qr_login.return_value = qr
+    displayed = []
+    monkeypatch.setattr(tg_auth, 'display_qr', displayed.append)
+    assert asyncio.run(tg_auth.sign_in_qr(client, 1, 10)).id == 42
+    assert len(displayed) == 2
+    qr.recreate.assert_awaited_once()
+
+
+def test_qr_login_supports_2fa(monkeypatch):
+    client = login_client()
+    qr = qr_login()
+    qr.wait.side_effect = errors.SessionPasswordNeededError(request=None)
+    client.qr_login.return_value = qr
+    monkeypatch.setattr(tg_auth, 'display_qr', lambda url: None)
+    prompt_answers(monkeypatch, ['secret-password'])
+    assert asyncio.run(tg_auth.sign_in_qr(client, 1, 10)).id == 42
+    client.sign_in.assert_awaited_once_with(password='secret-password')
+    client.send_code_request.assert_not_awaited()
+
+
+def test_qr_login_stops_at_total_deadline(monkeypatch):
+    client = login_client()
+    qr = qr_login()
+
+    async def expire(**kwargs):
+        await asyncio.sleep(0.01)
+        raise asyncio.TimeoutError
+
+    qr.wait.side_effect = expire
+    client.qr_login.return_value = qr
+    monkeypatch.setattr(tg_auth, 'display_qr', lambda url: None)
+    with pytest.raises(ValueError, match='не подтверждён'):
+        asyncio.run(tg_auth.sign_in_qr(client, 1, 0.001))
+    qr.recreate.assert_not_awaited()
+
+
+def test_qr_login_cancels_listener_if_display_fails(monkeypatch):
+    client = login_client()
+    qr = qr_login()
+    client.qr_login.return_value = qr
+    stopped = []
+
+    async def wait(**kwargs):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.append(True)
+
+    def fail_display(url):
+        raise OSError('terminal unavailable')
+
+    qr.wait.side_effect = wait
+    monkeypatch.setattr(tg_auth, 'display_qr', fail_display)
+    with pytest.raises(OSError):
+        asyncio.run(tg_auth.sign_in_qr(client, 1, 10))
+    assert stopped == [True]
+
+
+def test_qr_wrong_account_revokes_new_session_without_saving(monkeypatch, tmp_path):
+    client = login_client()
+    client.qr_login.return_value = qr_login()
+    monkeypatch.setattr(tg_auth, 'build_client', lambda *args, **kwargs: client)
+    monkeypatch.setattr(tg_auth, 'display_qr', lambda url: None)
+    output = tmp_path / 'wrong-account.yaml'
+    args = tg_auth.make_parser().parse_args(['+19999999999', '--qr', '--output', str(output)])
+    with pytest.raises(ValueError, match='другим аккаунтом'):
+        asyncio.run(tg_auth.authorize(args, APP))
+    client.log_out.assert_awaited_once()
+    client.disconnect.assert_awaited_once()
+    assert not output.exists()
+
+
+def test_display_qr_renders_locally_without_printing_token_text(capsys):
+    tg_auth.display_qr('tg://login?token=private-test-token')
+    captured = capsys.readouterr()
+    assert captured.out == '' and captured.err.strip()
+    assert 'private-test-token' not in captured.err
+    assert 'tg://login' not in captured.err
 
 
 def test_login_uses_fresh_session_and_saves_private_yaml(monkeypatch, tmp_path, capsys):
@@ -229,7 +426,7 @@ from telethon import types
 
 client = AsyncMock()
 client.session.save = lambda: 'isolated-test-session'
-client.send_code_request.return_value = SimpleNamespace(phone_code_hash='hash')
+client.send_code_request.return_value = types.auth.SentCode(types.auth.SentCodeTypeApp(5), 'hash')
 client.sign_in.return_value = types.User(42)
 client.is_user_authorized.return_value = True
 calls = []
@@ -245,11 +442,13 @@ tg_auth.TelegramClient = build
 api_arguments = API_ARGUMENTS
 
 def read_api_id(prompt):
+    if prompt == 'Код входа: ':
+        return '12345'
     assert not api_arguments, 'Provided API ID must not be requested'
     return '12345'
 
 builtins.input = read_api_id
-secrets = iter(['12345'] if len(api_arguments) == 2 else ['a' * 32, '12345'])
+secrets = iter([] if len(api_arguments) == 2 else ['a' * 32])
 tg_auth.getpass.getpass = lambda prompt: next(secrets)
 sys.stdin = SimpleNamespace(isatty=lambda: True)
 sys.argv = ['tgaccreds.py', '+12345678901', *api_arguments, '--output', str(root / 'credentials.yaml')]

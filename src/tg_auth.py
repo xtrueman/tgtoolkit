@@ -9,11 +9,12 @@ import os
 import re
 import sys
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 import omegaconf
 from loguru import logger
-from telethon import TelegramClient, errors, types
+from telethon import TelegramClient, errors, functions, types
 from telethon.sessions import StringSession
 
 
@@ -51,6 +52,8 @@ def make_parser():
     parser.add_argument('--output', type=Path, help='YAML с tgaccreds; по умолчанию data/accounts/tgaccreds-USER_ID.yaml')
     parser.add_argument('--overwrite', action='store_true', help='Разрешить замену указанного выходного файла')
     parser.add_argument('--timeout', type=parse_timeout, default=60, help='Таймаут каждого запроса Telegram, секунд')
+    parser.add_argument('--qr', action='store_true', help='Вход через QR-код вместо отправки кода входа')
+    parser.add_argument('--qr-timeout', type=parse_timeout, default=180, help='Время на подтверждение QR-кода, секунд')
     return parser
 
 
@@ -76,31 +79,131 @@ def app_credentials(api_id=None, api_hash=None):
     return dict(api_id=api_id, api_hash=api_hash)
 
 
+def report_code_delivery(sent):
+    if not isinstance(sent, types.auth.SentCode):
+        raise ValueError(f'Telegram не подтвердил отправку кода: {type(sent).__name__}')
+    delivery_type = type(sent.type).__name__
+    delivery = {
+        'SentCodeTypeApp': 'служебный чат Telegram на устройстве с активной сессией',
+        'SentCodeTypeSms': 'SMS на указанный номер',
+        'SentCodeTypeCall': 'телефонный звонок',
+        'SentCodeTypeFlashCall': 'короткий телефонный звонок',
+        'SentCodeTypeMissedCall': 'пропущенный телефонный звонок',
+        'SentCodeTypeEmailCode': 'электронная почта',
+        'SentCodeTypeFragmentSms': 'Fragment',
+        'SentCodeTypeFirebaseSms': 'SMS через Firebase',
+        'SentCodeTypeSmsWord': 'SMS со словом',
+        'SentCodeTypeSmsPhrase': 'SMS с фразой',
+    }.get(delivery_type, delivery_type)
+    if isinstance(sent.type, types.auth.SentCodeTypeSetUpEmailRequired):
+        raise ValueError('Telegram требует настроить email для входа; завершите настройку в официальном приложении')
+    logger.info('Telegram подтвердил запрос кода. Способ доставки: {} ({})', delivery, delivery_type)
+    if sent.next_type is None:
+        logger.info('Telegram не предложил запасной способ доставки кода')
+    else:
+        next_type = type(sent.next_type).__name__
+        logger.info('Запасной способ: {}; повторный запрос доступен через {} с; введите resend вместо кода',
+                    next_type, sent.timeout or 0)
+
+
 async def sign_in(client, phone, timeout):
+    logger.info('Отправляем в Telegram запрос кода входа для {}', phone)
     sent = await asyncio.wait_for(client.send_code_request(phone), timeout)
     if isinstance(sent, types.auth.SentCodeSuccess):
+        logger.info('Telegram подтвердил авторизацию без ввода кода')
         return sent.authorization.user
-    for attempt in range(3):
-        code = getpass.getpass('Код входа (ввод скрыт): ').strip().replace(' ', '')
+    report_code_delivery(sent)
+    loop = asyncio.get_running_loop()
+    resend_at = loop.time() + max(sent.timeout or 0, 0)
+    attempt = 0
+    resends = 0
+    while attempt < 3:
+        code = (await asyncio.to_thread(input, 'Код входа: ')).strip()
+        if code.lower() == 'resend':
+            if sent.next_type is None:
+                logger.warning('Повторный запрос недоступен: Telegram не предложил запасной способ доставки')
+                continue
+            remaining = math.ceil(resend_at - loop.time())
+            if remaining > 0:
+                logger.warning('До повторного запроса нужно подождать ещё {} с', remaining)
+                continue
+            if resends >= 2:
+                raise ValueError('Достигнут лимит двух повторных запросов кода за запуск')
+            logger.info('Отправляем в Telegram повторный запрос кода входа для {}', phone)
+            sent = await asyncio.wait_for(client(functions.auth.ResendCodeRequest(
+                phone_number=phone, phone_code_hash=sent.phone_code_hash)), timeout)
+            resends += 1
+            if isinstance(sent, types.auth.SentCodeSuccess):
+                logger.info('Telegram подтвердил авторизацию без ввода кода')
+                return sent.authorization.user
+            report_code_delivery(sent)
+            resend_at = loop.time() + max(sent.timeout or 0, 0)
+            continue
+        code = code.replace(' ', '')
+        attempt += 1
         if not code.isdigit():
             logger.warning('Код должен состоять из цифр')
             continue
         try:
             return await asyncio.wait_for(client.sign_in(phone=phone, code=code, phone_code_hash=sent.phone_code_hash), timeout)
         except errors.PhoneCodeInvalidError:
-            logger.warning('Неверный код; осталось попыток: {}', 2 - attempt)
+            logger.warning('Неверный код; осталось попыток: {}', 3 - attempt)
         except errors.SessionPasswordNeededError:
-            for password_attempt in range(3):
-                password = getpass.getpass('Пароль 2FA (ввод скрыт): ')
-                if not password:
-                    logger.warning('Пароль не должен быть пустым')
-                    continue
-                try:
-                    return await asyncio.wait_for(client.sign_in(password=password), timeout)
-                except errors.PasswordHashInvalidError:
-                    logger.warning('Неверный пароль; осталось попыток: {}', 2 - password_attempt)
-            raise ValueError('Не удалось пройти 2FA за три попытки')
+            return await sign_in_password(client, timeout)
     raise ValueError('Не удалось войти за три попытки')
+
+
+async def sign_in_password(client, timeout):
+    for attempt in range(3):
+        password = await asyncio.to_thread(getpass.getpass, 'Пароль 2FA (ввод скрыт): ')
+        if not password:
+            logger.warning('Пароль не должен быть пустым')
+            continue
+        try:
+            return await asyncio.wait_for(client.sign_in(password=password), timeout)
+        except errors.PasswordHashInvalidError:
+            logger.warning('Неверный пароль; осталось попыток: {}', 2 - attempt)
+    raise ValueError('Не удалось пройти 2FA за три попытки')
+
+
+def display_qr(url):
+    import qrcode
+
+    code = qrcode.QRCode(border=4)
+    code.add_data(url)
+    code.make(fit=True)
+    code.print_ascii(out=sys.stderr, invert=True)
+    sys.stderr.flush()
+
+
+async def sign_in_qr(client, timeout, qr_timeout):
+    logger.info('Запрашиваем QR-код входа; код подтверждения отправляться не будет')
+    qr = await asyncio.wait_for(client.qr_login(), timeout)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + qr_timeout
+    while loop.time() < deadline:
+        lifetime = (qr.expires - datetime.now(timezone.utc)).total_seconds()
+        scan_timeout = min(deadline - loop.time(), lifetime)
+        if scan_timeout > 0:
+            waiter = asyncio.create_task(qr.wait(timeout=scan_timeout))
+            try:
+                await asyncio.sleep(0)
+                logger.info('На телефоне: Telegram → Настройки → Устройства → Подключить устройство; отсканируйте QR-код')
+                display_qr(qr.url)
+                return await asyncio.wait_for(waiter, scan_timeout + timeout)
+            except errors.SessionPasswordNeededError:
+                return await sign_in_password(client, timeout)
+            except asyncio.TimeoutError:
+                logger.info('Срок ожидания QR-кода истёк')
+            finally:
+                if not waiter.done():
+                    waiter.cancel()
+                await asyncio.gather(waiter, return_exceptions=True)
+        if loop.time() >= deadline:
+            break
+        logger.info('Обновляем QR-код')
+        await asyncio.wait_for(qr.recreate(), timeout)
+    raise ValueError('QR-код не подтверждён за отведённое время; запустите вход заново')
 
 
 def default_output(user_id):
@@ -113,9 +216,9 @@ def default_output(user_id):
     return candidate
 
 
-def build_client(credentials):
+def build_client(credentials, receive_updates=False):
     return TelegramClient(StringSession(), credentials['api_id'], credentials['api_hash'],
-                          receive_updates=False, connection_retries=1, request_retries=0, flood_sleep_threshold=0)
+                          receive_updates=receive_updates, connection_retries=1, request_retries=0, flood_sleep_threshold=0)
 
 
 def save_credentials(path, credentials, overwrite=False):
@@ -139,12 +242,20 @@ def save_credentials(path, credentials, overwrite=False):
 
 async def authorize(args, credentials):
     phone = args.phone if args.phone is not None else parse_phone(input('Телефон в международном формате (+...): '))
-    client = build_client(credentials)
+    client = build_client(credentials, receive_updates=True) if args.qr else build_client(credentials)
     try:
         await asyncio.wait_for(client.connect(), args.timeout)
-        user = await sign_in(client, phone, args.timeout)
+        if args.qr:
+            user = await sign_in_qr(client, args.timeout, args.qr_timeout)
+        else:
+            user = await sign_in(client, phone, args.timeout)
         if not user or getattr(user, 'bot', False):
             raise ValueError('Нужен существующий пользовательский аккаунт Telegram')
+        if args.qr and '+' + (user.phone or '').lstrip('+') != phone:
+            revoked = await asyncio.wait_for(client.log_out(), args.timeout)
+            if not revoked:
+                raise RuntimeError('QR подтверждён другим аккаунтом; не удалось отозвать созданную сессию')
+            raise ValueError('QR подтверждён другим аккаунтом; созданная сессия отозвана, credentials не сохранены')
         if not await asyncio.wait_for(client.is_user_authorized(), args.timeout):
             raise RuntimeError('Telegram не подтвердил авторизацию')
         session_string = client.session.save()
