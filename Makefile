@@ -12,7 +12,7 @@ test:
 test-fast: test
 
 lint:
-	$(PYTHON) -m flake8 --select E,F,W src/ bin/ tests/ telegram_mcp.py
+	$(PYTHON) -m flake8 --select E,F,W src/ bin/ tests/
 
 clean:
 	find src bin tests -type d -name __pycache__ -exec rm -rf {} +
