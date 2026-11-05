@@ -64,5 +64,5 @@ def load_std_configs() -> AttrDict:
 
 cfg: AttrDict = load_std_configs()
 
-if os.environ.get("TGSUMMARIZER_DEBUG") == "1":
+if os.environ.get("TGTOOLKIT_DEBUG") == "1":
     cfg.logging.loglevel = "debug"
