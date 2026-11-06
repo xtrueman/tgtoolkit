@@ -1,0 +1,7 @@
+interface:
+  display_name: "Telegram Toolkit"
+  short_description: "Вложения, экспорт и функции сверх Telegram-MCP"
+  default_prompt: "Используй $telegram-toolkit для операций Telegram, которых нет в стандартном Telegram-MCP."
+
+policy:
+  allow_implicit_invocation: true
