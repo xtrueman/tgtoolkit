@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import subprocess
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +22,8 @@ import tg_contacts
 import tg_data
 import tg_dialog
 import tg_media
+import tg_mcp
+import tg_mcp_client
 import tg_message
 import tg_send
 import tg_utils
@@ -470,3 +474,69 @@ def test_credentials_defaults_load_without_legacy_sections(monkeypatch, tmp_path
     assert result.tgaccreds.session_string == 'test-session'
     assert 'telegram' not in result
     assert 'db' not in result
+
+
+def test_mcp_exposes_each_noninteractive_cli_action():
+    commands = tg_mcp.commands()
+    assert set(commands) == set(tg_mcp.DESCRIPTIONS)
+    for script in ('chats', 'dialog', 'message', 'contacts'):
+        parser = tg_cli.make_parser(script)
+        actions = next(item.choices for item in parser._actions if hasattr(item, 'choices') and isinstance(item.choices, dict))
+        assert {f"{script}_{action.replace('-', '_')}" for action in actions} <= set(commands)
+    assert 'send_msgs' in commands
+
+
+def test_mcp_dispatch_uses_shared_service_and_preserves_output(monkeypatch, tmp_path):
+    execute = AsyncMock(return_value={'items': [{'id': 1}], 'failed': 0, 'skipped': 0})
+    monkeypatch.setattr(tg_mcp.tg_service, 'execute', execute)
+    output = tmp_path / 'result.json'
+    content = asyncio.run(tg_mcp.call_tool('message_download', {
+        'chat_id': -1000000000099, 'message_id': 1, 'output': str(output), 'dry_run': True,
+    }))
+    assert json.loads(content[0].text)['items'] == [{'id': 1}]
+    script, args = execute.await_args.args
+    assert script == 'message'
+    assert (args.chat_id, args.message_id, args.dry_run, args.output) == (-1000000000099, 1, True, str(output))
+    assert not output.exists()
+
+
+def test_mcp_validates_arguments_before_shared_execution(monkeypatch):
+    execute = AsyncMock()
+    monkeypatch.setattr(tg_mcp.tg_service, 'execute', execute)
+    with pytest.raises(ValueError):
+        asyncio.run(tg_mcp.call_tool('message_react', {
+            'user_id': 42, 'message_id': 1, 'emoji': '👍', 'remove': True,
+        }))
+    execute.assert_not_awaited()
+
+
+def test_mcp_client_runs_stdio_server_and_compares_files(tmp_path):
+    contacts = tmp_path / 'contacts.json'
+    participants = tmp_path / 'participants.json'
+    output = tmp_path / 'result.json'
+    contacts.write_text(json.dumps({'contacts': [{'id': 1}, {'id': 2}]}))
+    participants.write_text(json.dumps({'participants': [{'id': 2}]}))
+    client = Path(__file__).resolve().parents[1] / 'bin' / 'mcp_client.py'
+    parameters = {'contacts': str(contacts), 'participants': str(participants), 'output': str(output)}
+    result = subprocess.run([sys.executable, str(client), 'contacts_compare', json.dumps(parameters)],
+                            capture_output=True, text=True, check=True, timeout=30)
+    response = json.loads(result.stdout)
+    assert not response['isError']
+    assert json.loads(response['content'][0]['text']) == {'contacts': [{'id': 1}]}
+    assert json.loads(output.read_text()) == {'contacts': [{'id': 1}]}
+
+
+def test_mcp_client_reports_startup_failure_without_attempt(monkeypatch):
+    monkeypatch.setattr(tg_mcp_client.sys, 'executable', '/nonexistent/telegram-toolkit-python')
+    status, result = asyncio.run(tg_mcp_client.invoke('chats_list', {}, 10))
+    assert status == 2
+    assert result['phase'] == 'startup'
+
+
+def test_mcp_client_reports_tool_error_without_startup_fallback():
+    client = Path(__file__).resolve().parents[1] / 'bin' / 'mcp_client.py'
+    parameters = {'user_id': 42, 'message_id': 1, 'emoji': '👍', 'remove': True}
+    result = subprocess.run([sys.executable, str(client), 'message_react', json.dumps(parameters)],
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 1
+    assert json.loads(result.stdout)['isError']
