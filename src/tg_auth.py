@@ -49,8 +49,8 @@ def make_parser():
     parser.add_argument('phone', nargs='?', type=parse_phone, help='Номер +79991234567; без аргумента запрашивается')
     parser.add_argument('api_id', nargs='?', type=parse_api_id, help='API ID; без аргумента запрашивается')
     parser.add_argument('api_hash', nargs='?', type=parse_api_hash, help='API hash; без аргумента запрашивается скрыто')
-    parser.add_argument('--output', type=Path, help='YAML с tgaccreds; по умолчанию data/accounts/tgaccreds-USER_ID.yaml')
-    parser.add_argument('--account', help='Имя нового аккаунта для сохранения в YAML')
+    parser.add_argument('--output', type=Path, help='YAML с tgaccs; по умолчанию data/accounts/tgaccreds-USER_ID.yaml')
+    parser.add_argument('--account', help='Имя нового аккаунта для сохранения в YAML; по умолчанию username или user_ID')
     parser.add_argument('--overwrite', action='store_true', help='Разрешить замену указанного выходного файла')
     parser.add_argument('--timeout', type=parse_timeout, default=60, help='Таймаут каждого запроса Telegram, секунд')
     parser.add_argument('--qr', action='store_true', help='Вход через QR-код вместо отправки кода входа')
@@ -222,10 +222,10 @@ def build_client(credentials, receive_updates=False):
                           receive_updates=receive_updates, connection_retries=1, request_retries=0, flood_sleep_threshold=0)
 
 
-def save_credentials(path, credentials, overwrite=False):
+def save_credentials(path, credentials, account, overwrite=False):
     path = Path(path).expanduser().absolute()
     check_output(path, overwrite)
-    value = omegaconf.OmegaConf.create({'tgaccreds': credentials})
+    value = omegaconf.OmegaConf.create({'tgaccs': {account: credentials}})
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     descriptor, temporary = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=path.parent)
     try:
@@ -263,11 +263,10 @@ async def authorize(args, credentials):
         if not session_string:
             raise RuntimeError('Не удалось получить StringSession')
         result = dict(api_id=credentials['api_id'], api_hash=credentials['api_hash'], session_string=session_string)
-        if getattr(args, 'account', None):
-            result = dict(name=args.account, **result)
+        account = getattr(args, 'account', None) or user.username or f'user_{user.id}'
         path = args.output or default_output(user.id)
         check_output(path, args.overwrite)
-        saved = save_credentials(path, result, overwrite=args.overwrite)
+        saved = save_credentials(path, result, account, overwrite=args.overwrite)
         logger.info('Credentials сохранены с правами 0600; аккаунт user_id={}', user.id)
         return saved
     finally:

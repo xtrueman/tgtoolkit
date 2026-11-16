@@ -14,7 +14,24 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-В `config/local.yaml` укажите `tgaccreds.api_id`, `api_hash` и авторизованную `session_string`.
+В `config/local.yaml` перечислите аккаунты в `tgaccs`; ключ — имя аккаунта, а внутри каждого укажите
+`api_id`, `api_hash` и авторизованную `session_string`:
+
+```yaml
+tgaccs:
+  xtrueman:
+    api_id: "API_ID"
+    api_hash: "API_HASH"
+    session_string: "STRING_SESSION"
+  alexkam:
+    api_id: "API_ID"
+    api_hash: "API_HASH"
+    session_string: "STRING_SESSION"
+```
+
+По умолчанию используется первый аккаунт. Для другого передайте `--account alexkam` в CLI или
+`account: "alexkam"` в параметрах MCP-инструмента. `mcp_server.py --account alexkam` меняет
+аккаунт по умолчанию для сервера; отдельный вызов MCP может его переопределить.
 Секреты не попадают в Git. Настройки загружаются через `src/config.py` из публичных YAML и затем `local.yaml`.
 Прокси HTTP/SOCKS/MTProto и логирование настраиваются в `config/app.yaml`.
 Для первичной авторизации используйте отдельный `bin/tgaccreds.py`; остальные команды не запрашивают телефон или код.
@@ -55,7 +72,8 @@ QR-код появится прямо в терминале. На телефон
 `--qr-timeout 180` задаёт общее время ожидания подтверждения. Сканировать нужно с аккаунта с указанным номером:
 при несовпадении новая сессия отзывается и credentials не сохраняются. Для QR нужна зависимость `qrcode` из requirements.txt.
 
-Результат — отдельный YAML с секцией `tgaccreds` и полями `api_id`, `api_hash`, `session_string`.
+Результат — отдельный YAML с аккаунтом в секции `tgaccs` и полями `api_id`, `api_hash`, `session_string`.
+Имя аккаунта задаёт `--account`; без него используется Telegram username или `user_ID`.
 По умолчанию файл сохраняется в `data/accounts/tgaccreds-USER_ID.yaml` внутри репозитория,
 с числовым суффиксом, если имя уже занято. Права файла — `0600`; stdout содержит только путь.
 `--output` задаёт другой файл, `--overwrite` разрешает его полную замену без чтения/слияния содержимого.

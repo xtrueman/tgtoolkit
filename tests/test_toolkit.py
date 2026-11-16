@@ -139,7 +139,7 @@ def test_unknown_id_does_not_change_entity_type():
 
 
 def test_shared_proxy_with_auth(monkeypatch):
-    monkeypatch.setitem(config.cfg, 'tgaccreds', dict(api_id=1, api_hash='test', session_string='test'))
+    monkeypatch.setitem(config.cfg, 'tgaccs', dict(first=dict(api_id=1, api_hash='test', session_string='test')))
     monkeypatch.setitem(config.cfg, 'proxy', dict(enabled=True, type='socks5', url='socks5://name:p%40ss@localhost:1080'))
     captured = {}
     monkeypatch.setattr(tg_client, 'StringSession', lambda value: value)
@@ -518,43 +518,43 @@ def test_readme_examples_match_parsers():
 
 def test_credentials_defaults_load_without_legacy_sections(monkeypatch, tmp_path):
     (tmp_path / 'app.yaml').write_text('logging:\n  loglevel: info\n')
-    (tmp_path / 'tgaccreds.yaml').write_text('tgaccreds:\n  api_id: "!!!"\n  api_hash: "!!!"\n  session_string: "!!!"\n')
+    (tmp_path / 'tgaccreds.yaml').write_text('tgaccs: {}\n')
     credentials = dict(api_id=12345, api_hash='a' * 32, session_string='test-session')
-    (tmp_path / 'local.yaml').write_text(json.dumps({'tgaccreds': credentials}))
+    (tmp_path / 'local.yaml').write_text(json.dumps({'tgaccs': {'first': credentials}}))
     monkeypatch.setattr(config, 'config_dir', tmp_path)
     result = config.load_std_configs()
-    assert result.tgaccreds.session_string == 'test-session'
+    assert result.tgaccs.first.session_string == 'test-session'
+    assert 'tgaccreds' not in result
     assert 'telegram' not in result
     assert 'db' not in result
 
 
 def test_default_account_follows_local_config_order(monkeypatch, tmp_path):
-    (tmp_path / 'tgaccreds.yaml').write_text('tgaccreds:\n  api_id: "!!!"\n')
-    (tmp_path / 'local.yaml').write_text(json.dumps({
-        'other': dict(name='other', api_id=2), 'tgaccreds': dict(name='first', api_id=1),
-    }))
+    (tmp_path / 'tgaccreds.yaml').write_text('tgaccs:\n  first:\n    api_id: 1\n')
+    (tmp_path / 'local.yaml').write_text(json.dumps({'tgaccs': {'other': {'api_id': 2}, 'first': {'api_id': 3}}}))
     monkeypatch.setattr(config, 'config_dir', tmp_path)
     monkeypatch.setattr(config, 'cfg', config.load_std_configs())
-    assert config.telegram_account()['name'] == 'other'
+    assert config.telegram_account()['api_id'] == 2
+    assert config.telegram_account('first')['api_id'] == 3
 
 
 def test_account_selection_and_validation(monkeypatch):
-    first = dict(name='first', api_id=1, api_hash='first-hash', session_string='first-session')
-    second = dict(name='second', api_id=2, api_hash='second-hash', session_string='second-session')
-    monkeypatch.setattr(config, 'cfg', dict(tgaccreds=first, another=second, proxy={}))
+    first = dict(api_id=1, api_hash='first-hash', session_string='first-session')
+    second = dict(api_id=2, api_hash='second-hash', session_string='second-session')
+    monkeypatch.setattr(config, 'cfg', dict(tgaccs=dict(first=first, second=second), proxy={}))
     assert config.telegram_account() is first
     assert config.telegram_account('second') is second
     with pytest.raises(ValueError, match='Неизвестный Telegram-аккаунт'):
         config.telegram_account('missing')
-    monkeypatch.setitem(config.cfg, 'another', dict(second, name='first'))
-    with pytest.raises(ValueError, match='Повторяющееся имя'):
+    monkeypatch.setitem(config.cfg['tgaccs'], 'broken', 'invalid')
+    with pytest.raises(ValueError, match='должны быть словарём'):
         config.telegram_account('first')
 
 
 def test_account_passes_to_client_and_session(monkeypatch):
-    first = dict(name='first', api_id=1, api_hash='first-hash', session_string='first-session')
-    second = dict(name='second', api_id=2, api_hash='second-hash', session_string='second-session')
-    monkeypatch.setattr(config, 'cfg', dict(tgaccreds=first, other=second, proxy={}))
+    first = dict(api_id=1, api_hash='first-hash', session_string='first-session')
+    second = dict(api_id=2, api_hash='second-hash', session_string='second-session')
+    monkeypatch.setattr(config, 'cfg', dict(tgaccs=dict(first=first, second=second), proxy={}))
     monkeypatch.setattr(tg_client, 'StringSession', lambda value: value)
     monkeypatch.setattr(tg_client, 'TelegramClient', lambda *args, **kwargs: args)
     assert tg_client.build_client() == ('first-session', 1, 'first-hash')
@@ -575,8 +575,7 @@ def test_all_cli_account_options(script, arguments):
 
 
 def test_mcp_account_is_per_call(monkeypatch):
-    monkeypatch.setattr(config, 'cfg', dict(
-        tgaccreds=dict(name='first', api_id=1), another=dict(name='second', api_id=2)))
+    monkeypatch.setattr(config, 'cfg', dict(tgaccs=dict(first=dict(api_id=1), second=dict(api_id=2))))
     execute = AsyncMock(return_value={'dialogs': []})
     monkeypatch.setattr(tg_mcp.tg_service, 'execute', execute)
     monkeypatch.setattr(tg_mcp, 'default_account', 'first')

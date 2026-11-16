@@ -61,25 +61,23 @@ def load_std_configs() -> AttrDict:
         raise TypeError("Merged config must be a DictConfig, got ListConfig")
     result = _to_native(merged)
     if config_files[-1].name == 'local.yaml':
-        local_keys = configs[-1].keys()
-        return AttrDict((key, result[key]) for key in dict.fromkeys((*local_keys, *result)))
+        local_accounts = configs[-1].get('tgaccs')
+        if isinstance(local_accounts, omegaconf.DictConfig) and isinstance(result.get('tgaccs'), dict):
+            accounts = result['tgaccs']
+            result['tgaccs'] = AttrDict((name, accounts[name]) for name in dict.fromkeys((*local_accounts, *accounts)))
     return result
 
 
 def telegram_accounts(settings=None):
     settings = cfg if settings is None else settings
-    accounts = {}
-    for section, value in settings.items():
-        if not isinstance(value, dict):
-            continue
-        if section != 'tgaccreds' and not any(key in value for key in ('api_id', 'api_hash', 'session_string')):
-            continue
-        name = value.get('name') or (section if section == 'tgaccreds' else None)
+    accounts = settings.get('tgaccs', {})
+    if not isinstance(accounts, dict):
+        raise ValueError('Секция tgaccs должна быть словарём аккаунтов')
+    for name, value in accounts.items():
         if not isinstance(name, str) or not name.strip():
-            raise ValueError(f'Укажите name для аккаунта в секции {section}')
-        if name in accounts:
-            raise ValueError(f'Повторяющееся имя Telegram-аккаунта: {name}')
-        accounts[name] = value
+            raise ValueError('Имена аккаунтов в tgaccs должны быть непустыми строками')
+        if not isinstance(value, dict):
+            raise ValueError(f'Реквизиты аккаунта {name} в tgaccs должны быть словарём')
     return accounts
 
 

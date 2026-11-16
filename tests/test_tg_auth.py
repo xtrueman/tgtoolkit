@@ -142,7 +142,7 @@ def test_qr_login_listens_before_display_and_saves_without_requesting_code(monke
     client.send_code_request.assert_not_awaited()
     client.sign_in.assert_not_awaited()
     client.disconnect.assert_awaited_once()
-    assert omegaconf.OmegaConf.to_container(omegaconf.OmegaConf.load(output)) == dict(tgaccreds=CREDS)
+    assert omegaconf.OmegaConf.to_container(omegaconf.OmegaConf.load(output)) == dict(tgaccs=dict(user_42=CREDS))
 
 
 def test_qr_login_refreshes_expired_token(monkeypatch):
@@ -238,7 +238,7 @@ def test_login_uses_fresh_session_and_saves_private_yaml(monkeypatch, tmp_path, 
         return client
 
     output = tmp_path / 'account.yaml'
-    args = tg_auth.make_parser().parse_args(['--output', str(output)])
+    args = tg_auth.make_parser().parse_args(['--output', str(output), '--account', 'example'])
     monkeypatch.setattr(tg_auth, 'build_client', build)
     monkeypatch.setattr('builtins.input', lambda prompt: '+1 (234) 567-8901')
     prompt_answers(monkeypatch, ['12345'])
@@ -248,7 +248,7 @@ def test_login_uses_fresh_session_and_saves_private_yaml(monkeypatch, tmp_path, 
     client.send_code_request.assert_awaited_once_with('+12345678901')
     client.sign_in.assert_awaited_once_with(phone='+12345678901', code='12345', phone_code_hash='code-hash')
     client.disconnect.assert_awaited_once()
-    assert omegaconf.OmegaConf.to_container(omegaconf.OmegaConf.load(output)) == dict(tgaccreds=CREDS)
+    assert omegaconf.OmegaConf.to_container(omegaconf.OmegaConf.load(output)) == dict(tgaccs=dict(example=CREDS))
     assert output.stat().st_mode & 0o777 == 0o600
     captured = capsys.readouterr()
     assert 'test-session' not in captured.out + captured.err
@@ -343,11 +343,11 @@ def test_save_refuses_overwrite_and_writes_only_credentials(tmp_path):
     output.write_text('logging: invalid-for-config\ndb: old\n')
     original = output.read_bytes()
     with pytest.raises(FileExistsError):
-        tg_auth.save_credentials(output, CREDS)
+        tg_auth.save_credentials(output, CREDS, 'example')
     assert output.read_bytes() == original
-    tg_auth.save_credentials(output, CREDS, overwrite=True)
+    tg_auth.save_credentials(output, CREDS, 'example', overwrite=True)
     result = omegaconf.OmegaConf.to_container(omegaconf.OmegaConf.load(output))
-    assert result == dict(tgaccreds=CREDS)
+    assert result == dict(tgaccs=dict(example=CREDS))
     assert output.stat().st_mode & 0o777 == 0o600
 
 
@@ -357,7 +357,7 @@ def test_save_refuses_symlink(tmp_path):
     link = tmp_path / 'link.yaml'
     link.symlink_to(target)
     with pytest.raises(ValueError, match='ссылкой'):
-        tg_auth.save_credentials(link, CREDS, overwrite=True)
+        tg_auth.save_credentials(link, CREDS, 'example', overwrite=True)
     assert target.read_text() == '{}'
 
 
@@ -462,7 +462,7 @@ client.disconnect.assert_awaited_once()
     result = subprocess.run([sys.executable, str(runner)], cwd=tmp_path, capture_output=True, text=True, timeout=20)
     assert result.returncode == 0, result.stderr
     saved = omegaconf.OmegaConf.to_container(omegaconf.OmegaConf.load(output))
-    assert saved == dict(tgaccreds=dict(APP, session_string='isolated-test-session'))
+    assert saved == dict(tgaccs=dict(user_42=dict(APP, session_string='isolated-test-session')))
     assert not (tmp_path / 'config').exists()
     assert APP['api_hash'] not in result.stdout + result.stderr
     assert 'isolated-test-session' not in result.stdout + result.stderr
