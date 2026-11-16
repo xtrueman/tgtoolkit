@@ -4,6 +4,7 @@ import asyncio
 import json
 import subprocess
 import sys
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -173,6 +174,23 @@ def test_contacts_compare_mixed_json_formats(tmp_path):
 
 def test_native_voice_is_not_generic_document():
     assert tg_utils.detect_media_type(message(1, voice=True)) == 'voice'
+
+
+def test_download_history_excludes_webpage_previews(monkeypatch):
+    preview = SimpleNamespace(id=1, media=types.MessageMediaWebPage(webpage=types.WebPageEmpty(id=1)), photo=True)
+    voice = message(2, voice=True)
+
+    async def history(*args):
+        for item in (preview, voice):
+            yield item
+
+    async def collect(kind):
+        args = SimpleNamespace(type=kind)
+        return [item.id async for item in tg_media.selected_history(None, None, args)]
+
+    monkeypatch.setattr(tg_data, 'iter_history', history)
+    assert asyncio.run(collect('all')) == [2]
+    assert asyncio.run(collect('photo,voice')) == [2]
 
 
 def test_download_atomic_skip_and_modified_media(tmp_path):
@@ -350,6 +368,40 @@ def test_wrong_chat_message_rejected():
         asyncio.run(tg_message.run(client, args))
 
 
+def test_callback_button_requires_exact_unique_callback_and_supports_dry_run():
+    msg = message(1)
+    msg.reply_markup = types.ReplyInlineMarkup(rows=[types.KeyboardButtonRow(buttons=[
+        types.KeyboardButtonCallback(text='Далее', data=b'next'),
+        types.KeyboardButtonUrl(text='Ссылка', url='https://example.com'),
+    ])])
+    client = fake_client([msg])
+    dry = parsed('message', 'click', '--channel-id', '99', '--message-id', '1', '--button', 'Далее', '--dry-run')
+    result = asyncio.run(tg_message.run(client, dry))
+    assert result['button'] == 'Далее' and result['dry_run']
+    client.assert_not_awaited()
+    url = parsed('message', 'click', '--channel-id', '99', '--message-id', '1', '--button', 'Ссылка')
+    with pytest.raises(ValueError):
+        asyncio.run(tg_message.run(client, url))
+    msg.reply_markup.rows[0].buttons.append(types.KeyboardButtonCallback(text='Далее', data=b'other'))
+    with pytest.raises(ValueError):
+        asyncio.run(tg_message.run(client, dry))
+
+
+def test_callback_button_sends_message_bound_payload():
+    msg = message(1)
+    msg.reply_markup = types.ReplyInlineMarkup(rows=[types.KeyboardButtonRow(buttons=[
+        types.KeyboardButtonCallback(text='Далее', data=b'next'),
+    ])])
+    client = fake_client([msg])
+    client.return_value = types.messages.BotCallbackAnswer(cache_time=0, message='Готово')
+    args = parsed('message', 'click', '--channel-id', '99', '--message-id', '1', '--button', 'Далее')
+    result = asyncio.run(tg_message.run(client, args))
+    request = client.await_args.args[0]
+    assert isinstance(request, functions.messages.GetBotCallbackAnswerRequest)
+    assert request.peer == PEER and request.msg_id == 1 and request.data == b'next'
+    assert result['answer']['message'] == 'Готово'
+
+
 def test_transcribe_local_needs_no_telegram(monkeypatch, tmp_path):
     path = tmp_path / 'audio.ogg'
     path.write_bytes(b'audio')
@@ -474,6 +526,87 @@ def test_credentials_defaults_load_without_legacy_sections(monkeypatch, tmp_path
     assert result.tgaccreds.session_string == 'test-session'
     assert 'telegram' not in result
     assert 'db' not in result
+
+
+def test_default_account_follows_local_config_order(monkeypatch, tmp_path):
+    (tmp_path / 'tgaccreds.yaml').write_text('tgaccreds:\n  api_id: "!!!"\n')
+    (tmp_path / 'local.yaml').write_text(json.dumps({
+        'other': dict(name='other', api_id=2), 'tgaccreds': dict(name='first', api_id=1),
+    }))
+    monkeypatch.setattr(config, 'config_dir', tmp_path)
+    monkeypatch.setattr(config, 'cfg', config.load_std_configs())
+    assert config.telegram_account()['name'] == 'other'
+
+
+def test_account_selection_and_validation(monkeypatch):
+    first = dict(name='first', api_id=1, api_hash='first-hash', session_string='first-session')
+    second = dict(name='second', api_id=2, api_hash='second-hash', session_string='second-session')
+    monkeypatch.setattr(config, 'cfg', dict(tgaccreds=first, another=second, proxy={}))
+    assert config.telegram_account() is first
+    assert config.telegram_account('second') is second
+    with pytest.raises(ValueError, match='Неизвестный Telegram-аккаунт'):
+        config.telegram_account('missing')
+    monkeypatch.setitem(config.cfg, 'another', dict(second, name='first'))
+    with pytest.raises(ValueError, match='Повторяющееся имя'):
+        config.telegram_account('first')
+
+
+def test_account_passes_to_client_and_session(monkeypatch):
+    first = dict(name='first', api_id=1, api_hash='first-hash', session_string='first-session')
+    second = dict(name='second', api_id=2, api_hash='second-hash', session_string='second-session')
+    monkeypatch.setattr(config, 'cfg', dict(tgaccreds=first, other=second, proxy={}))
+    monkeypatch.setattr(tg_client, 'StringSession', lambda value: value)
+    monkeypatch.setattr(tg_client, 'TelegramClient', lambda *args, **kwargs: args)
+    assert tg_client.build_client() == ('first-session', 1, 'first-hash')
+    assert tg_client.build_client('second') == ('second-session', 2, 'second-hash')
+
+
+@pytest.mark.parametrize('script,arguments', [
+    ('chats', ['list']),
+    ('dialog', ['unread', '--username', 'example']),
+    ('message', ['dump', '--username', 'example', '--message-id', '1']),
+    ('contacts', ['list']),
+    ('send_msgs', ['--username', 'example', '--text', 'test']),
+])
+def test_all_cli_account_options(script, arguments):
+    assert tg_cli.make_parser(script).parse_args(arguments + ['--account', 'second']).account == 'second'
+    if script != 'send_msgs':
+        assert tg_cli.make_parser(script).parse_args(['--account', 'first'] + arguments).account == 'first'
+
+
+def test_mcp_account_is_per_call(monkeypatch):
+    monkeypatch.setattr(config, 'cfg', dict(
+        tgaccreds=dict(name='first', api_id=1), another=dict(name='second', api_id=2)))
+    execute = AsyncMock(return_value={'dialogs': []})
+    monkeypatch.setattr(tg_mcp.tg_service, 'execute', execute)
+    monkeypatch.setattr(tg_mcp, 'default_account', 'first')
+    assert 'account' in tg_mcp.input_schema(tg_mcp.commands()['chats_list'][2])['properties']
+    asyncio.run(tg_mcp.call_tool('chats_list', {'account': 'second'}))
+    assert execute.await_args.args[1].account == 'second'
+    asyncio.run(tg_mcp.call_tool('chats_list', {}))
+    assert execute.await_args.args[1].account == 'first'
+
+
+def test_parallel_operations_use_independent_accounts(monkeypatch):
+    @asynccontextmanager
+    async def session(timeout, account):
+        await asyncio.sleep(0)
+        yield account
+
+    async def run(client, args):
+        await asyncio.sleep(0)
+        return client
+
+    monkeypatch.setattr(tg_client, 'session', session)
+    monkeypatch.setattr(tg_chats, 'run', run)
+
+    async def execute():
+        return await asyncio.gather(*(
+            tg_cli.execute('chats', SimpleNamespace(action='list', timeout=1, account=name))
+            for name in ('first', 'second')
+        ))
+
+    assert asyncio.run(execute()) == ['first', 'second']
 
 
 def test_mcp_exposes_each_noninteractive_cli_action():

@@ -33,6 +33,7 @@ DESCRIPTIONS = {
     'message_transcribe': 'Расшифровать локальный файл или аудио/видео из сообщения.',
     'message_react': 'Добавить или удалить реакцию сообщения.',
     'message_pin': 'Закрепить или открепить сообщение.',
+    'message_click': 'Нажать callback-кнопку бота по точному названию в указанном сообщении.',
     'contacts_list': 'Получить контакты аккаунта.',
     'contacts_compare': 'Сравнить локальные файлы контактов и участников.',
     'contacts_add': 'Добавить контакт.',
@@ -108,6 +109,7 @@ server = Server('telegram-toolkit', instructions=(
     'Операции работают с личным аккаунтом. Изменения выполняйте только по явному поручению пользователя. '
     'Пути файлов должны быть абсолютными. Ошибку записи не повторяйте вслепую: она могла частично выполниться.'
 ))
+default_account = None
 
 
 @server.list_tools()
@@ -123,6 +125,9 @@ async def call_tool(name, arguments):
     if name not in available:
         raise ValueError(f'Неизвестная операция: {name}')
     script, action, subparser = available[name]
+    arguments = dict(arguments)
+    if default_account is not None:
+        arguments.setdefault('account', default_account)
     argv = arguments_for_cli(action, subparser, arguments)
     try:
         args = tg_cli.make_parser(script).parse_args(argv)
@@ -143,4 +148,14 @@ async def serve():
 
 
 def main():
+    global default_account
+    parser = argparse.ArgumentParser(description='MCP-сервер Telegram toolkit')
+    parser.add_argument('--account', help='Аккаунт по умолчанию; отдельный вызов MCP может его переопределить')
+    default_account = parser.parse_args().account
+    if default_account is not None:
+        import config
+        try:
+            config.telegram_account(default_account)
+        except ValueError as exc:
+            parser.error(str(exc))
     asyncio.run(serve())

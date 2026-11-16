@@ -37,11 +37,16 @@ def main():
     parser.add_argument('tool', nargs='?', help='Имя инструмента; без него выводится список инструментов')
     parser.add_argument('arguments', nargs='?', default='{}', help='JSON-объект с параметрами')
     parser.add_argument('--timeout', type=float, default=600)
+    parser.add_argument('--account', help='Имя Telegram-аккаунта')
     args = parser.parse_args()
     try:
         values = json.loads(args.arguments)
         if not isinstance(values, dict) or args.timeout <= 0:
             raise ValueError('Нужен JSON-объект и положительный timeout')
+        if args.account is not None:
+            if 'account' in values and values['account'] != args.account:
+                raise ValueError('Аккаунты в --account и JSON не совпадают')
+            values['account'] = args.account
     except ValueError as exc:
         parser.error(str(exc))
     try:

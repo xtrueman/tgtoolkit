@@ -106,6 +106,8 @@ async def download(client, messages, output, overwrite=False, dry_run=False):
 async def selected_history(client, entity, args):
     kinds = set(args.type.replace('-', '_').split(','))
     async for message in tg_data.iter_history(client, entity, args):
+        if type(getattr(message, 'media', None)).__name__ == 'MessageMediaWebPage':
+            continue
         if 'all' in kinds or tg_utils.detect_media_type(message) in kinds:
             yield message
 

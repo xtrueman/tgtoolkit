@@ -3,6 +3,7 @@
 import asyncio
 from pathlib import Path
 
+import config
 import tg_chats
 import tg_client
 import tg_contacts
@@ -14,6 +15,8 @@ import tg_send
 
 
 def validate(script, args):
+    if getattr(args, 'account', None) is not None:
+        config.telegram_account(args.account)
     if args.timeout <= 0:
         raise ValueError('--timeout должен быть больше нуля')
     typed_target = getattr(args, 'user_id', None) or getattr(args, 'channel_id', None)
@@ -73,6 +76,6 @@ async def execute(script, args):
     if script == 'message' and args.action == 'transcribe' and args.file:
         async with asyncio.timeout(args.timeout):
             return await tg_message.transcribe(Path(args.file).expanduser(), args)
-    async with tg_client.session(args.timeout) as client:
+    async with tg_client.session(args.timeout, getattr(args, 'account', None)) as client:
         return await {'chats': tg_chats.run, 'dialog': tg_dialog.run, 'message': tg_message.run,
                       'contacts': tg_contacts.run, 'send_msgs': tg_send.run}[script](client, args)

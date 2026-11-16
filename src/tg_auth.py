@@ -50,6 +50,7 @@ def make_parser():
     parser.add_argument('api_id', nargs='?', type=parse_api_id, help='API ID; без аргумента запрашивается')
     parser.add_argument('api_hash', nargs='?', type=parse_api_hash, help='API hash; без аргумента запрашивается скрыто')
     parser.add_argument('--output', type=Path, help='YAML с tgaccreds; по умолчанию data/accounts/tgaccreds-USER_ID.yaml')
+    parser.add_argument('--account', help='Имя нового аккаунта для сохранения в YAML')
     parser.add_argument('--overwrite', action='store_true', help='Разрешить замену указанного выходного файла')
     parser.add_argument('--timeout', type=parse_timeout, default=60, help='Таймаут каждого запроса Telegram, секунд')
     parser.add_argument('--qr', action='store_true', help='Вход через QR-код вместо отправки кода входа')
@@ -262,6 +263,8 @@ async def authorize(args, credentials):
         if not session_string:
             raise RuntimeError('Не удалось получить StringSession')
         result = dict(api_id=credentials['api_id'], api_hash=credentials['api_hash'], session_string=session_string)
+        if getattr(args, 'account', None):
+            result = dict(name=args.account, **result)
         path = args.output or default_output(user.id)
         check_output(path, args.overwrite)
         saved = save_credentials(path, result, overwrite=args.overwrite)

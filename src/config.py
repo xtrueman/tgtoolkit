@@ -59,7 +59,39 @@ def load_std_configs() -> AttrDict:
     merged = omegaconf.OmegaConf.merge(*configs)
     if isinstance(merged, omegaconf.ListConfig):
         raise TypeError("Merged config must be a DictConfig, got ListConfig")
-    return _to_native(merged)
+    result = _to_native(merged)
+    if config_files[-1].name == 'local.yaml':
+        local_keys = configs[-1].keys()
+        return AttrDict((key, result[key]) for key in dict.fromkeys((*local_keys, *result)))
+    return result
+
+
+def telegram_accounts(settings=None):
+    settings = cfg if settings is None else settings
+    accounts = {}
+    for section, value in settings.items():
+        if not isinstance(value, dict):
+            continue
+        if section != 'tgaccreds' and not any(key in value for key in ('api_id', 'api_hash', 'session_string')):
+            continue
+        name = value.get('name') or (section if section == 'tgaccreds' else None)
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f'Укажите name для аккаунта в секции {section}')
+        if name in accounts:
+            raise ValueError(f'Повторяющееся имя Telegram-аккаунта: {name}')
+        accounts[name] = value
+    return accounts
+
+
+def telegram_account(name=None):
+    accounts = telegram_accounts()
+    if not accounts:
+        raise ValueError('Не настроены Telegram-аккаунты в config/local.yaml')
+    if name is None:
+        return next(iter(accounts.values()))
+    if name not in accounts:
+        raise ValueError(f'Неизвестный Telegram-аккаунт: {name}. Доступны: {", ".join(accounts)}')
+    return accounts[name]
 
 
 cfg: AttrDict = load_std_configs()

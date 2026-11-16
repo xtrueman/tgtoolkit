@@ -44,6 +44,7 @@ def date(value):
 
 
 def common(parser, output=True):
+    parser.add_argument('--account', default=argparse.SUPPRESS, help='Имя Telegram-аккаунта из config/local.yaml')
     parser.add_argument('--format', choices=('json', 'text'), default='json')
     if output:
         parser.add_argument('--output')
@@ -106,12 +107,13 @@ def make_parser(script):
         parser.add_argument('--delay', type=seconds, default=3)
         parser.add_argument('--dry-run', action='store_true')
         return parser
+    parser.add_argument('--account', default=None, help='Имя Telegram-аккаунта из config/local.yaml')
     subparsers = parser.add_subparsers(dest='action', required=True)
     actions = {
         'chats': ('list', 'clean-empty', 'create'),
         'dialog': ('export', 'unread', 'participants', 'invite', 'clean-service', 'mark-read',
                    'transfer', 'download', 'settings'),
-        'message': ('dump', 'download', 'transcribe', 'react', 'pin'),
+        'message': ('dump', 'download', 'transcribe', 'react', 'pin', 'click'),
         'contacts': ('list', 'compare', 'add', 'delete'),
     }[script]
     for action in actions:
@@ -173,7 +175,7 @@ def make_parser(script):
                 audio = config.cfg.get('toolkit', {}).get('audio', {})
                 for name, default in (('model', 'large-v3'), ('language', ''), ('device', 'auto'), ('compute-type', 'auto')):
                     sub.add_argument(f'--{name}', default=audio.get(name.replace('-', '_'), default))
-            if action in ('download', 'react', 'pin'):
+            if action in ('download', 'react', 'pin', 'click'):
                 sub.add_argument('--dry-run', action='store_true')
             if action == 'download':
                 sub.add_argument('--output', required=True)
@@ -187,6 +189,8 @@ def make_parser(script):
             elif action == 'pin':
                 sub.add_argument('--unpin', action='store_true')
                 sub.add_argument('--notify', action='store_true')
+            elif action == 'click':
+                sub.add_argument('--button', required=True)
         elif script == 'contacts':
             if action == 'list':
                 sub.add_argument('--with-dialog', action='store_true')

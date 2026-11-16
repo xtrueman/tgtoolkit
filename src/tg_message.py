@@ -25,6 +25,18 @@ async def run(client, args):
         raise ValueError('Сообщение не найдено в указанном диалоге')
     if args.action == 'dump':
         return dict(raw_tl_object=tg_data.serialize(message), stringified=message.stringify())
+    if args.action == 'click':
+        markup = message.reply_markup
+        rows = getattr(markup, 'rows', [])
+        buttons = [button for row in rows for button in row.buttons if button.text == args.button]
+        if len(buttons) != 1 or not isinstance(buttons[0], types.KeyboardButtonCallback):
+            raise ValueError('Нужна одна callback-кнопка с точным названием в указанном сообщении')
+        result = dict(chat_id=message.chat_id, message_id=message.id, button=args.button, dry_run=args.dry_run)
+        if not args.dry_run:
+            answer = await client(functions.messages.GetBotCallbackAnswerRequest(
+                peer=peer, msg_id=message.id, data=buttons[0].data))
+            result['answer'] = tg_data.serialize(answer)
+        return result
     if args.action == 'download':
         messages = await tg_media.album_messages(client, peer, message) if args.album else [message]
         if not any(tg_utils.detect_media_type(item) in tg_media.FILE_TYPES for item in messages):

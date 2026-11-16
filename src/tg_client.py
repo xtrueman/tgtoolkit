@@ -12,14 +12,14 @@ from telethon.sessions import StringSession
 import config
 
 
-def build_client():
-    settings = config.cfg.tgaccreds
+def build_client(account=None):
+    settings = config.telegram_account(account)
     required = ('api_id', 'api_hash', 'session_string')
     if any(settings.get(key) in (None, '', '!!!') for key in required):
-        raise ValueError('Заполните tgaccreds в config/local.yaml')
+        raise ValueError('Заполните api_id, api_hash и session_string выбранного аккаунта в config/local.yaml')
     api_id = int(settings['api_id'])
     if api_id <= 0:
-        raise ValueError('tgaccreds.api_id должен быть положительным числом')
+        raise ValueError('api_id выбранного аккаунта должен быть положительным числом')
     options = dict(receive_updates=False, connection_retries=1, request_retries=0, flood_sleep_threshold=0)
     proxy = config.cfg.get('proxy', {})
     if proxy.get('enabled'):
@@ -43,8 +43,8 @@ def build_client():
 
 
 @asynccontextmanager
-async def session(timeout=600):
-    client = build_client()
+async def session(timeout=600, account=None):
+    client = build_client(account) if account is not None else build_client()
     try:
         async with asyncio.timeout(timeout):
             await client.connect()
